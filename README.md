@@ -4,7 +4,7 @@ C++ (LibTorch) and Python (PyTorch) library for training and running 1-bit Binar
 
 Weights are bit-packed into `uint64_t` (CPU) or `uint32_t` (CUDA) words (~32x smaller than FP32). Both APIs share the same `libbitorch_core` C++/CUDA backend.
 
-## What's Inside
+## Overview
 
 - **Kernels (`csrc/cpu/`, `csrc/cuda/`)**
   - `W1A1` XNOR-POPCNT GEMM: 4x4 register-blocked AVX2 `vpshufb` / Harley-Seal CSA popcount on CPU; 64x64 shared-memory tiled `__popc` on CUDA.
@@ -127,6 +127,15 @@ Measured on Intel Core i7-8550U (4C/8T, AVX2+POPCNT) and NVIDIA GeForce 940MX (4
 | `Train(128x4096 -> 4096)` (Fwd+Bwd) | CUDA | 22.928 ms | 117.581 ms | 15.893 ms | 1.44x | 7.40x |
 | `Conv3x3 256->256 16x16` (Inf) | CUDA | 4.878 ms | 7.606 ms | 0.745 ms | 6.55x | 10.22x |
 | `Conv3x3 512->512 8x8` (Inf) | CUDA | 3.758 ms | 11.725 ms | 0.544 ms | 6.91x | 21.55x |
+
+<p align="center">
+  <img src="benchmarks/python/charts/cpu_linear_inference.png" alt="CPU Linear Inference" width="49%" />
+  <img src="benchmarks/python/charts/cuda_linear_inference.png" alt="CUDA Linear Inference" width="49%" />
+</p>
+<p align="center">
+  <img src="benchmarks/python/charts/cpu_conv2d_inference.png" alt="CPU Conv2d Inference" width="49%" />
+  <img src="benchmarks/python/charts/cuda_conv2d_inference.png" alt="CUDA Conv2d Inference" width="49%" />
+</p>
 
 ### W1A8 (BitNet) vs. W1A32 vs. W1A1 vs. FP32
 

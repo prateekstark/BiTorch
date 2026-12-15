@@ -1,23 +1,14 @@
-"""
-Algorithm #1: Bayes-FF (Bayesian Signal-to-Noise Goodness & Uncertainty-Driven Local Learning)
+"""Bayes-FF: layer-local Forward-Forward training with epistemic SNR goodness.
 
-Key Novel Contributions:
-  1. Epistemic Signal-to-Noise (SNR) Goodness:
-     Using BayesBiNN's Bernoulli weight posterior q(w=+1) = sigmoid(2*lam) and
-     Local Reparameterisation (LRT), every layer outputs an exact pre-activation
-     Gaussian N(mu, sigma^2) where:
-         mu    = x @ (alpha * tanh(lam))^T + b
-         var   = x^2 @ (alpha^2 * (1 - tanh(lam)^2))^T
-     Goodness is defined as:
-         g_Bayes(x) = mean_j( act(mu_j)^2 / (var_j + eps) )
-     Maximizing g_Bayes on positives increases signal AND collapses epistemic
-     variance (crystallizing binary weights on real features); minimizing on
-     negatives suppresses signal AND raises posterior uncertainty!
-  2. Free Binary Normalization:
-     Passing sign(z).detach() to the next layer automatically strips magnitude
-     (constant L2 norm sqrt(D)) with zero cross-layer backprop.
-  3. Built-in Calibrated OOD Detection & Early-Exit Confidence:
-     g_Bayes(x) directly separates in-distribution from out-of-distribution inputs.
+Under a Bernoulli weight posterior q(w = +1) = sigmoid(2 * lam) with local
+reparameterization, each layer produces pre-activation mean mu and variance var:
+    mu  = x @ (alpha * tanh(lam))^T + b
+    var = x^2 @ (alpha^2 * (1 - tanh(lam)^2))^T
+
+Goodness is defined as mean_j(ReLU(mu_j)^2 / (var_j + eps)). Maximizing this
+on positive pairs increases signal while reducing weight variance; minimizing
+on negatives suppresses signal and increases uncertainty. Passing sign(mu)
+between layers strips magnitude without cross-layer backprop.
 """
 
 import math

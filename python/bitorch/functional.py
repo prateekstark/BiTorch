@@ -66,7 +66,7 @@ def binary_linear_packed(
     alpha: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Ultra-fast inference-only W1A1 Binary Linear using pre-packed 1-bit weights."""
+    """Inference-only W1A1 binary linear using pre-packed 1-bit weights."""
     return _C.binary_linear_packed(input, weight_packed, in_features, alpha, bias)
 
 
@@ -77,7 +77,7 @@ def w1a32_linear_packed(
     alpha: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fast W1A32 (1-bit packed weights x FP32 activations) Linear kernel (BitNet/BayesBiNN)."""
+    """W1A32 linear (1-bit packed weights x FP32 activations)."""
     return _C.w1a32_linear_packed(input, weight_packed, in_features, alpha, bias)
 
 
@@ -88,7 +88,7 @@ def w1a8_linear_packed(
     alpha: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fast BitNet W1A8 (1-bit packed weights x per-token INT8 activations) Linear kernel."""
+    """W1A8 linear (1-bit packed weights x per-token INT8 activations)."""
     return _C.w1a8_linear_packed(input, weight_packed, in_features, alpha, bias)
 
 

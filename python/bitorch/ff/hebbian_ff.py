@@ -1,13 +1,8 @@
-"""
-Algorithm #3: Pure-Bit Hebbian-FF + Bop (True Zero-Autograd, Zero-STE, 1-Bit Packed Training)
+"""Zero-autograd 1-bit Forward-Forward layers with in-place Bop bit-flipping.
 
-Key Novel Contributions:
-  1. ZERO PyTorch autograd, ZERO STE, ZERO FP32 latent weights!
-     The model's weights ARE the 1-bit packed uint64 (CPU) / uint32 (CUDA) tensors
-     (0.125 bytes/param — 32x smaller than FP32!).
-  2. Forward pass runs directly via BiTorch's AVX2/CUDA XNOR-POPCNT BGEMM.
-  3. Analytical local SymBa Hebbian gradient is computed without any autograd graph
-     and fed directly into an in-place bitwise XOR Bop flipper on the packed words!
+Weights are stored directly as bit-packed int64 (CPU) or int32 (CUDA) buffers
+with no FP32 shadow weights and no autograd graph. Forward passes use packed
+XNOR-POPCNT BGEMM, and local SymBa Hebbian updates flip bits in-place in C++/CUDA.
 """
 
 import math

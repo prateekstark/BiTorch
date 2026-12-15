@@ -1,9 +1,7 @@
-"""
-CwComp-FF (Channel-Wise Competitive Forward-Forward, AAAI 2024) for Binary ConvNets.
+"""Channel-wise competitive Forward-Forward (CwComp, AAAI 2024) for BinaryConv2d.
 
-Eliminates synthetic negative data completely by partitioning each BinaryConv2d
-layer's output channels into `num_classes` competitive groups and training each
-layer locally with cross-entropy over per-group pre-sign goodness!
+Partitions output channels into `num_classes` groups and applies local
+cross-entropy over per-group pre-sign goodness without synthetic negatives.
 """
 
 from typing import Dict, List, Tuple

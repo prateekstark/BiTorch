@@ -1,21 +1,10 @@
-"""
-Algorithm #2: Delta-Surprise Local Learning for Binary RetNet 2.0
+"""Block-local Delta-Surprise training for BinaryRetNetLM (memory='delta').
 
-Key Novel Contributions:
-  1. Zero-Overhead Exact Delta-Surprise Extraction in Parallel:
-     In RetNet 2.0's Delta-Rule memory (S_t = g*S_{t-1} + beta_t * k_t^T (v_t - g*k_t*S_{t-1})),
-     the parallel triangular solve computes u_t = beta_t * (v_t - g*k_t*S_{t-1}).
-     Thus the exact per-timestep predictive-coding error is simply:
-         e_t = u_t / beta_t = v_t - g * k_t * S_{t-1}
-     computed in parallel with ZERO extra loop overhead!
-  2. Two-Stage Block-Local Training (Solves Early-Layer Logit-Lens Degradation):
-     - Lower/Middle Binary Blocks (l < split_layer): trained purely locally with
-       Contrastive Delta-Surprise Loss (minimize normalized surprise on real sequences,
-       maximize surprise on corrupted/shuffled negatives) — ZERO vocab-head projection,
-       ZERO cross-layer backprop, saving ~310MB/layer of logit tensors!
-     - Upper Binary Blocks (l >= split_layer): trained with block-local SOLO / Frozen-Lens
-       Next-Token Cross-Entropy (or Layer-Local Lens-DPO for chosen/rejected pairs).
-  3. O(1) Depth Activation Memory + O(1) Recurrent Inference State + 1-Bit Packed Weights!
+In RetNet's delta-rule update, the parallel triangular solve computes
+u_t = beta_t * (v_t - g * k_t S_{t-1}), so the per-timestep prediction error
+e_t = u_t / beta_t is available directly in parallel. Lower blocks minimize
+normalized predictive surprise locally without a vocab-head projection; upper
+blocks train with a read-only shared final norm and LM head.
 """
 
 from typing import Dict, List, Optional, Tuple

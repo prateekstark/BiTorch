@@ -1,15 +1,8 @@
-"""
-LOMO-Bop: Low-Memory Layer-Wise Fused Backward + FP16 Binary Optimizer.
+"""LOMO-Bop: layer-wise fused backward Bop with FP16 momentum.
 
-Registers `register_post_accumulate_grad_hook` on every binary parameter so
-the instant a layer's gradient finishes computing during `loss.backward()`,
-LOMO-Bop:
-  1. Updates its compact FP16 momentum EMA buffer (2 bytes/param instead of 8 B for AdamW)
-  2. Flips binary weights in-place
-  3. Immediately frees `p.grad = None` (ZERO stored gradient buffer across layers!)
-
-Total memory for binary layers drops from 16 B/param (FP32 AdamW) to ~2–6 B/param,
-enabling multi-billion-parameter from-scratch BNN training on consumer GPUs!
+Registers `register_post_accumulate_grad_hook` on binary parameters to update
+the FP16 EMA buffer, flip weights in-place, and clear `p.grad = None` during
+`loss.backward()` so full-model gradients are never stored simultaneously.
 """
 
 from typing import Iterable, List, Optional

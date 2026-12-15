@@ -1,9 +1,8 @@
-"""
-True 1-Bit Packed `.bitorch` Checkpoint Format (up to 32x smaller on disk than FP32 .pt!).
+"""1-bit packed `.bitorch` checkpoint serialization.
 
-Saves binary layers as compact 1-bit packed integer tensors + per-channel alpha
-instead of full FP32 latent weights, and restores directly into frozen packed
-inference buffers (or optionally unpacks back to {-1, +1} for further fine-tuning).
+Saves binary layers as bit-packed integer tensors plus per-channel alpha scales
+instead of FP32 latent weights, restoring directly into frozen inference buffers
+(or unpacking back to {-1, +1} when `unpack_weights=True`).
 """
 
 import os

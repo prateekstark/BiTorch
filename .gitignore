@@ -1,0 +1,14 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.so
+*.o
+*.a
+*.pt
+*.bitorch
+*.bin
+.DS_Store

@@ -1,6 +1,7 @@
 #include "bitorch/kernels.h"
 
 #include <cmath>
+#include <cstring>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -167,8 +168,9 @@ void blinear_backward_cpu(
 
     // 2. Compute grad_input ONLY if needed
     if (needs_input_grad) {
-        auto w_bin = torch::empty_like(weight);
-        sign_forward_cpu(weight.contiguous().data_ptr<float>(), w_bin.data_ptr<float>(), N * K);
+        auto w_c = weight.contiguous();
+        auto w_bin = torch::empty_like(w_c);
+        sign_forward_cpu(w_c.data_ptr<float>(), w_bin.data_ptr<float>(), N * K);
 
         auto gi_raw = torch::mm(go_scaled, w_bin);
         grad_input = torch::empty_like(gi_raw);

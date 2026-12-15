@@ -109,6 +109,14 @@ def test_binary_lora_linear_and_apply(device, mode):
     trainable = [n for n, p in base_model.named_parameters() if p.requires_grad]
     assert all("lora_" in n for n in trainable)
     assert all(p.grad is not None for p in base_model.parameters() if p.requires_grad)
+    # Regression: layer 0 lora_B MUST receive nonzero gradient flowing through layer 2's frozen 1-bit base
+    # even though layer 2's lora_B is zero-initialized!
+    assert base_model[0].lora_B.grad.abs().sum().item() > 0.0
+
+    # Regression: .float() must NOT corrupt w_packed integer dtype!
+    orig_dtype = base_model[0].w_packed.dtype
+    base_model.float()
+    assert base_model[0].w_packed.dtype == orig_dtype
 
 
 @pytest.mark.parametrize("device", DEVICES)

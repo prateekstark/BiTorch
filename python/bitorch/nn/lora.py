@@ -16,6 +16,33 @@ import torch.nn.functional as F
 from .. import functional as BF
 
 
+class _FrozenPackedBaseFn(torch.autograd.Function):
+    """Forward uses packed 1-bit C++/CUDA kernel; backward propagates grad_x through
+    the frozen 1-bit base weight (unpacking transiently) without storing FP32 weights."""
+
+    @staticmethod
+    def forward(ctx, x, w_packed, alpha, bias, in_features: int, mode: str):
+        ctx.save_for_backward(w_packed, alpha)
+        ctx.in_features = in_features
+        if mode == "w1a8":
+            return BF.w1a8_linear_packed(x, w_packed, in_features, alpha, bias)
+        if mode == "w1a32":
+            return BF.w1a32_linear_packed(x, w_packed, in_features, alpha, bias)
+        return BF.binary_linear_packed(x, w_packed, in_features, alpha, bias)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            w_packed, alpha = ctx.saved_tensors
+            w_bin = BF.unpack_bits(w_packed, ctx.in_features)
+            go = grad_output.contiguous().view(-1, w_bin.size(0))
+            if alpha is not None:
+                go = go * alpha.unsqueeze(0)
+            grad_x = torch.mm(go, w_bin).view(grad_output.shape[:-1] + (ctx.in_features,))
+        return grad_x, None, None, None, None, None
+
+
 class BinaryLoRALinear(nn.Module):
     """
     Frozen 1-bit packed base weight (NO FP32 weight stored!) + trainable LoRA adapters:
@@ -66,23 +93,23 @@ class BinaryLoRALinear(nn.Module):
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     def _apply(self, fn):
-        old_dev = self.w_packed.device
-        old_w = BF.unpack_bits(self.w_packed, self.in_features)
+        old_packed = self.w_packed
+        # Detach w_packed during super()._apply(fn) so dtype casts (.half/.float) never corrupt packed bits
+        self._buffers["w_packed"] = None
         super()._apply(fn)
         new_dev = self.lora_A.device
-        if new_dev != old_dev:
-            self.w_packed = BF.pack_bits(old_w.to(new_dev))
+        if old_packed is not None:
+            if new_dev != old_packed.device:
+                old_w = BF.unpack_bits(old_packed, self.in_features)
+                self._buffers["w_packed"] = BF.pack_bits(old_w.to(new_dev))
+            else:
+                self._buffers["w_packed"] = old_packed
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
-            if self.mode == "w1a8":
-                base_out = BF.w1a8_linear_packed(x, self.w_packed, self.in_features, self.alpha, self.bias)
-            elif self.mode == "w1a32":
-                base_out = BF.w1a32_linear_packed(x, self.w_packed, self.in_features, self.alpha, self.bias)
-            else:
-                base_out = BF.binary_linear_packed(x, self.w_packed, self.in_features, self.alpha, self.bias)
-
+        base_out = _FrozenPackedBaseFn.apply(
+            x, self.w_packed, self.alpha, self.bias, self.in_features, self.mode
+        )
         lora_out = F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scaling
         return base_out + lora_out
 

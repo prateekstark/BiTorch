@@ -108,8 +108,10 @@ def load_packed(
     payload = torch.load(path, map_location="cpu", weights_only=False)
     target_dev = device or next(model.parameters(), torch.tensor(0)).device
 
-    # Load non-binary state (norms, biases, embeddings, heads)
+    # Load non-binary state and move model to target device BEFORE populating packed buffers
+    # (so model.to() does not trigger _apply()->unfreeze() on the packed buffers).
     model.load_state_dict(payload["fp32_state"], strict=False)
+    model.to(target_dev)
 
     mod_map = dict(model.named_modules())
     for name, info in payload["packed_layers"].items():
@@ -155,20 +157,7 @@ def load_packed(
             else:
                 mod.weight.copy_(w_restored)
 
-    model.to(target_dev)
     if not unpack_weights:
         model.eval()
-        # Re-ensure frozen buffers are on target_dev after model.to()
-        for name, info in payload["packed_layers"].items():
-            if name in mod_map:
-                mod = mod_map[name]
-                cols = 1
-                for s in info["orig_shape"][1:]:
-                    cols *= s
-                w_unp = BF.unpack_bits(info["w_packed"], cols).to(target_dev)
-                mod._weight_packed = BF.pack_bits(w_unp)
-                if info["alpha"] is not None and not (hasattr(mod, "alpha") and isinstance(mod.alpha, nn.Parameter)):
-                    mod._cached_alpha = info["alpha"].to(target_dev)
-                mod._frozen = True
 
     return payload.get("metadata", {})

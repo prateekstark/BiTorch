@@ -9,6 +9,7 @@ namespace kernels {
 
 torch::Tensor pack_tensor(const torch::Tensor& input) {
     TORCH_CHECK(input.dtype() == torch::kFloat32, "BiTorch pack_tensor expects float32 tensor");
+    TORCH_CHECK(input.dim() >= 1 && input.size(-1) > 0, "BiTorch pack_tensor expects non-empty last dimension");
     auto contig = input.contiguous();
     const int64_t cols = contig.size(-1);
     const int64_t rows = contig.numel() / cols;
@@ -112,6 +113,7 @@ torch::Tensor bgemm(
     int64_t K,
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
+    TORCH_CHECK(a_packed.device() == b_packed.device(), "bgemm: a_packed and b_packed must be on the same device");
     auto a = a_packed.contiguous();
     auto b = b_packed.contiguous();
     const int64_t M = a.size(0);
@@ -164,6 +166,7 @@ torch::Tensor w1a32_linear_packed(
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
     TORCH_CHECK(input.dtype() == torch::kFloat32, "w1a32_linear_packed expects float32 input");
+    TORCH_CHECK(input.device() == weight_packed.device(), "w1a32_linear_packed: device mismatch");
     TORCH_CHECK(input.size(-1) == in_features,
                 "Input last dim (", input.size(-1), ") != in_features (", in_features, ")");
     auto in_2d = input.contiguous().view({-1, in_features});
@@ -219,6 +222,7 @@ torch::Tensor w1a8_linear_packed(
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
     TORCH_CHECK(input.dtype() == torch::kFloat32, "w1a8_linear_packed expects float32 input");
+    TORCH_CHECK(input.device() == weight_packed.device(), "w1a8_linear_packed: device mismatch");
     TORCH_CHECK(input.size(-1) == in_features,
                 "Input last dim (", input.size(-1), ") != in_features (", in_features, ")");
     auto in_2d = input.contiguous().view({-1, in_features});
@@ -298,6 +302,8 @@ torch::Tensor bconv2d_forward_packed(
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
     TORCH_CHECK(input.dim() == 4, "BinaryConv2d expects 4D NCHW input");
+    TORCH_CHECK(input.dtype() == torch::kFloat32, "BinaryConv2d expects float32 input");
+    TORCH_CHECK(input.device() == weight_packed.device(), "BinaryConv2d input and weight_packed must be on the same device");
     auto in_c = input.contiguous();
     auto w_c = weight_packed.contiguous();
 
@@ -307,6 +313,7 @@ torch::Tensor bconv2d_forward_packed(
     const int64_t W = in_c.size(3);
     const int64_t H_out = (H + 2 * pad_h - dil_h * (kH - 1) - 1) / stride_h + 1;
     const int64_t W_out = (W + 2 * pad_w - dil_w * (kW - 1) - 1) / stride_w + 1;
+    TORCH_CHECK(H_out > 0 && W_out > 0, "BinaryConv2d invalid output spatial dimensions");
 
     auto out = torch::empty(
         {B, C_out, H_out, W_out},

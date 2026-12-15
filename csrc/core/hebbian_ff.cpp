@@ -70,6 +70,11 @@ std::tuple<torch::Tensor, torch::Tensor, double, double, int64_t> hebbian_ff_bop
 
     torch::NoGradGuard no_grad;
 
+    TORCH_CHECK(w_packed.is_contiguous(), "hebbian_ff_bop_step requires contiguous w_packed");
+    TORCH_CHECK(x_pos.device() == w_packed.device() && x_neg.device() == w_packed.device() &&
+                momentum.device() == w_packed.device(),
+                "hebbian_ff_bop_step: all tensors must be on the same device");
+
     auto xp = x_pos.contiguous().view({-1, in_features});
     auto xn = x_neg.contiguous().view({-1, in_features});
     const int64_t B = xp.size(0);

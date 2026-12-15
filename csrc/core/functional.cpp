@@ -17,6 +17,7 @@ public:
         torch::autograd::AutogradContext* ctx,
         const torch::Tensor& input,
         int64_t ste_type_int) {
+        TORCH_CHECK(input.dtype() == torch::kFloat32, "BiTorch sign_ste expects float32 input");
         ctx->save_for_backward({input});
         ctx->saved_data["ste_type"] = ste_type_int;
 
@@ -74,6 +75,10 @@ public:
         bool weight_scale,
         int64_t ste_type_int) {
 
+        TORCH_CHECK(input.dtype() == torch::kFloat32 && weight.dtype() == torch::kFloat32,
+                    "BiTorch binary_linear expects float32 tensors");
+        TORCH_CHECK(input.device() == weight.device(),
+                    "BiTorch binary_linear input and weight must be on the same device");
         const int64_t in_features = weight.size(1);
         auto in_2d = input.contiguous().view({-1, in_features});
         auto a_packed = kernels::pack_tensor(in_2d);
@@ -86,6 +91,7 @@ public:
             alpha = res.second;
         } else {
             b_packed = kernels::pack_tensor(weight);
+            alpha = torch::empty({0}, input.options());
         }
 
         c10::optional<torch::Tensor> alpha_opt = weight_scale ? c10::optional<torch::Tensor>(alpha) : c10::nullopt;
@@ -136,9 +142,10 @@ public:
                     : go_2d;
 
                 if (need_gi) {
-                    auto w_bin = torch::empty_like(weight);
+                    auto w_c = weight.contiguous();
+                    auto w_bin = torch::empty_like(w_c);
                     kernels::sign_forward_cuda(
-                        weight.contiguous().data_ptr<float>(), w_bin.data_ptr<float>(), weight.numel());
+                        w_c.data_ptr<float>(), w_bin.data_ptr<float>(), w_c.numel());
                     auto gi_raw = torch::mm(go_scaled, w_bin);
                     grad_input = torch::empty_like(gi_raw);
                     kernels::ste_backward_cuda(
@@ -255,8 +262,8 @@ public:
         torch::Tensor grad_weight;
 
         if (need_gi || need_gw) {
-            auto x_bin = torch::empty_like(input);
-            auto w_bin = torch::empty_like(weight);
+            torch::Tensor x_bin = need_gw ? torch::empty_like(input) : input;
+            torch::Tensor w_bin = need_gi ? torch::empty_like(weight) : weight;
             if (input.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
                 if (need_gw) kernels::sign_forward_cuda(input.data_ptr<float>(), x_bin.data_ptr<float>(), input.numel());

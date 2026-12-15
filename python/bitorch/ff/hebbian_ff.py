@@ -55,13 +55,16 @@ class PureBitHebbianFFLinear(nn.Module):
             self.register_buffer("bias", None)
 
     def _apply(self, fn):
-        # Repack w_packed if moving between CPU (int64) <-> CUDA (int32)
-        old_dev = self.w_packed.device
-        old_w = BF.unpack_bits(self.w_packed, self.in_features)
+        old_packed = self.w_packed
+        self._buffers["w_packed"] = None
         super()._apply(fn)
         new_dev = self.momentum.device
-        if new_dev != old_dev:
-            self.w_packed = BF.pack_bits(old_w.to(new_dev))
+        if old_packed is not None:
+            if new_dev != old_packed.device:
+                old_w = BF.unpack_bits(old_packed, self.in_features)
+                self._buffers["w_packed"] = BF.pack_bits(old_w.to(new_dev))
+            else:
+                self._buffers["w_packed"] = old_packed
         return self
 
     def packed_weight_bytes(self) -> int:

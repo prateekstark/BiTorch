@@ -9,14 +9,18 @@
 
 #include <bitorch/bitorch.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <sys/mman.h>
@@ -75,8 +79,61 @@ private:
     const uint16_t* data_ = nullptr;
 };
 
+struct TokenSpan {
+    const uint16_t* ptr = nullptr;
+    size_t len = 0;
+    size_t size() const { return len; }
+    const uint16_t* data() const { return ptr; }
+};
+
+struct CharTokenizer {
+    std::vector<char> itos;
+    std::array<int, 256> stoi;
+
+    std::vector<uint16_t> load_and_encode(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("Failed to open text file: " + path);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (text.empty()) throw std::runtime_error("Empty text file: " + path);
+
+        std::array<bool, 256> seen{};
+        for (unsigned char c : text) seen[c] = true;
+        stoi.fill(-1);
+        itos.clear();
+        for (int c = 0; c < 256; ++c) {
+            if (seen[c]) {
+                stoi[c] = static_cast<int>(itos.size());
+                itos.push_back(static_cast<char>(c));
+            }
+        }
+        std::vector<uint16_t> tokens(text.size());
+        for (size_t i = 0; i < text.size(); ++i) {
+            tokens[i] = static_cast<uint16_t>(stoi[static_cast<unsigned char>(text[i])]);
+        }
+        return tokens;
+    }
+
+    std::vector<int64_t> encode(const std::string& s) const {
+        std::vector<int64_t> out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            if (stoi[c] >= 0) out.push_back(stoi[c]);
+        }
+        return out;
+    }
+
+    std::string decode(const std::vector<int64_t>& ids) const {
+        std::string out;
+        out.reserve(ids.size());
+        for (int64_t id : ids) {
+            if (id >= 0 && static_cast<size_t>(id) < itos.size()) out.push_back(itos[id]);
+        }
+        return out;
+    }
+};
+
 void sample_batch(
-    const MappedTokens& ds,
+    const TokenSpan& ds,
     int64_t batch_size,
     int64_t seq_len,
     std::mt19937_64& rng,
@@ -345,9 +402,14 @@ struct BinaryRetNet100M {
     }
 
     torch::Tensor forward_hidden(const torch::Tensor& input_ids) const {
+        const int64_t T = input_ids.size(1);
+        auto cos_t = (T == cos_cache.size(2)) ? cos_cache : cos_cache.narrow(2, 0, T);
+        auto sin_t = (T == sin_cache.size(2)) ? sin_cache : sin_cache.narrow(2, 0, T);
+        auto mask_t = (T == decay_mask.size(2)) ? decay_mask : decay_mask.narrow(2, 0, T).narrow(3, 0, T);
+
         auto x = torch::embedding(embed_w, input_ids);
         for (const auto& blk : blocks) {
-            x = blk.forward(x, cos_cache, sin_cache, decay_mask);
+            x = blk.forward(x, cos_t, sin_t, mask_t);
         }
         return rms_norm(x, final_norm_w);
     }
@@ -381,7 +443,7 @@ struct BinaryRetNet100M {
 
 double eval_val_loss(
     const BinaryRetNet100M& model,
-    const MappedTokens& val_ds,
+    const TokenSpan& val_ds,
     int64_t batch_size,
     int64_t seq_len,
     const torch::Device& device,
@@ -398,6 +460,37 @@ double eval_val_loss(
         sum_loss += loss.item<double>();
     }
     return sum_loss / static_cast<double>(n_batches);
+}
+
+std::string generate_text(
+    const BinaryRetNet100M& model,
+    const CharTokenizer& tok,
+    const std::string& prompt,
+    int64_t max_new_tokens,
+    int64_t max_ctx,
+    double temperature,
+    const torch::Device& device) {
+    torch::NoGradGuard ng;
+    auto ids = tok.encode(prompt);
+    if (ids.empty()) ids.push_back(0);
+    for (int64_t i = 0; i < max_new_tokens; ++i) {
+        int64_t start = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - max_ctx);
+        int64_t len = static_cast<int64_t>(ids.size()) - start;
+        auto ctx = torch::empty({1, len}, torch::kInt64);
+        auto* cp = ctx.data_ptr<int64_t>();
+        for (int64_t j = 0; j < len; ++j) cp[j] = ids[static_cast<size_t>(start + j)];
+        auto logits = model.forward(ctx.to(device));
+        auto last = logits.select(1, len - 1).squeeze(0); // [V]
+        int64_t next_id = 0;
+        if (temperature <= 0.0) {
+            next_id = last.argmax().item<int64_t>();
+        } else {
+            auto probs = torch::softmax(last / static_cast<float>(temperature), 0);
+            next_id = torch::multinomial(probs, 1).item<int64_t>();
+        }
+        ids.push_back(next_id);
+    }
+    return tok.decode(ids);
 }
 
 double get_peak_cuda_mb() {
@@ -420,19 +513,25 @@ void reset_peak_cuda() {
 
 int main(int argc, char** argv) {
     std::string data_dir;
+    std::string text_file;
     if (const char* env_dir = std::getenv("TINYSTORIES_DIR")) {
         data_dir = env_dir;
     }
     int64_t steps = 300;
     int64_t batch_size = 4;
     int64_t seq_len = 64;
+    int64_t d_model = 896;
+    int64_t n_layers = 10;
+    int64_t n_heads = 8;
     double lr = 3e-4;
+    double head_lr_base = 3e-3;
     double eps = 1e-3;
     int64_t zo_rank = 4;
     int64_t lora_rank = 8;
     int64_t lazy_interval = 50;
     double momentum = 0.5;
     int64_t log_every = 50;
+    int64_t gen_tokens = 200;
     int64_t seed = 42;
     std::string mode_str = "w1a8";
 
@@ -443,22 +542,28 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--data-dir") data_dir = next_val(arg);
+        else if (arg == "--text-file") text_file = next_val(arg);
         else if (arg == "--steps") steps = std::stoll(next_val(arg));
         else if (arg == "--batch-size") batch_size = std::stoll(next_val(arg));
         else if (arg == "--seq-len") seq_len = std::stoll(next_val(arg));
+        else if (arg == "--d-model") d_model = std::stoll(next_val(arg));
+        else if (arg == "--n-layers") n_layers = std::stoll(next_val(arg));
+        else if (arg == "--n-heads") n_heads = std::stoll(next_val(arg));
         else if (arg == "--lr") lr = std::stod(next_val(arg));
+        else if (arg == "--head-lr") head_lr_base = std::stod(next_val(arg));
         else if (arg == "--eps") eps = std::stod(next_val(arg));
         else if (arg == "--zo-rank") zo_rank = std::stoll(next_val(arg));
         else if (arg == "--lora-rank") lora_rank = std::stoll(next_val(arg));
         else if (arg == "--lazy-interval") lazy_interval = std::stoll(next_val(arg));
         else if (arg == "--momentum") momentum = std::stod(next_val(arg));
         else if (arg == "--log-every") log_every = std::stoll(next_val(arg));
+        else if (arg == "--gen-tokens") gen_tokens = std::stoll(next_val(arg));
         else if (arg == "--seed") seed = std::stoll(next_val(arg));
         else if (arg == "--mode") mode_str = next_val(arg);
     }
 
-    if (data_dir.empty()) {
-        std::cerr << "Error: pass --data-dir or set TINYSTORIES_DIR\n";
+    if (text_file.empty() && data_dir.empty()) {
+        std::cerr << "Error: pass --text-file <input.txt> or --data-dir <dir> (or set TINYSTORIES_DIR)\n";
         return 1;
     }
 
@@ -470,21 +575,38 @@ int main(int argc, char** argv) {
     const bool use_cuda = torch::cuda::is_available();
     torch::Device device(use_cuda ? torch::kCUDA : torch::kCPU);
 
-    MappedTokens train_ds(data_dir + "/train.bin");
-    MappedTokens val_ds(data_dir + "/val.bin");
+    std::unique_ptr<MappedTokens> train_map, val_map;
+    std::vector<uint16_t> text_tokens;
+    CharTokenizer char_tok;
+    TokenSpan train_ds, val_ds;
+    int64_t vocab_size = 4096;
+    const bool is_char_mode = !text_file.empty();
 
-    std::cout << "=== BiTorch Native C++ 100M Zero-Autograd Training ===\n";
+    if (is_char_mode) {
+        text_tokens = char_tok.load_and_encode(text_file);
+        vocab_size = static_cast<int64_t>(char_tok.itos.size());
+        const size_t n_train = (text_tokens.size() * 9) / 10;
+        train_ds = {text_tokens.data(), n_train};
+        val_ds = {text_tokens.data() + n_train, text_tokens.size() - n_train};
+    } else {
+        train_map = std::make_unique<MappedTokens>(data_dir + "/train.bin");
+        val_map = std::make_unique<MappedTokens>(data_dir + "/val.bin");
+        train_ds = {train_map->data(), train_map->size()};
+        val_ds = {val_map->data(), val_map->size()};
+    }
+
+    std::cout << "=== BiTorch Native C++ Zero-Autograd Training ===\n";
     std::cout << "Device: " << (use_cuda ? "CUDA" : "CPU")
               << " | Mode: " << mode_str
+              << " | Vocab: " << vocab_size
               << " | Train tokens: " << train_ds.size()
               << " | Val tokens: " << val_ds.size() << "\n";
 
-    // 100.05M-parameter RetNet 2.0 (d=896, L=10, H=8, vf=2, ffn=2, V=4096)
     BinaryRetNet100M model(
-        /*vocab=*/4096,
-        /*d=*/896,
-        /*layers=*/10,
-        /*heads=*/8,
+        /*vocab=*/vocab_size,
+        /*d=*/d_model,
+        /*layers=*/n_layers,
+        /*heads=*/n_heads,
         /*v_factor=*/2,
         /*ffn_mult=*/2,
         /*lora_rank=*/lora_rank,
@@ -519,7 +641,6 @@ int main(int argc, char** argv) {
     auto head_v_w = torch::zeros_like(model.embed_w);
     auto head_m_b = torch::zeros_like(model.lm_head_b);
     auto head_v_b = torch::zeros_like(model.lm_head_b);
-    const double head_lr_base = 3e-3;
     const double b1 = 0.9, b2 = 0.999, adam_eps = 1e-8;
 
     const double val_loss0 = eval_val_loss(model, val_ds, batch_size, seq_len, device);
@@ -640,5 +761,11 @@ int main(int argc, char** argv) {
               << (opt.state_memory_bytes() / (1024.0 * 1024.0)) << " MB"
               << " | Peak GPU VRAM: " << std::setprecision(1) << peak_mb << " MB\n";
     std::cout << "========================================================================\n";
+
+    if (is_char_mode && gen_tokens > 0) {
+        std::cout << "\n--- Sample Generation (temp=0.8, 0-autograd trained) ---\n";
+        std::cout << generate_text(model, char_tok, "ROMEO:\n", gen_tokens, seq_len, 0.8, device) << "\n";
+        std::cout << "--------------------------------------------------------\n";
+    }
     return 0;
 }

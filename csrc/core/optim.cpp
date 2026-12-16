@@ -1,4 +1,10 @@
 #include "bitorch/optim.h"
+#include <algorithm>
+#include <cmath>
+#include <ATen/CPUGeneratorImpl.h>
+#ifdef BITORCH_WITH_CUDA
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#endif
 
 namespace bitorch {
 namespace optim {
@@ -146,6 +152,159 @@ PosteriorStats BayesBiNN2::posterior_stats() const {
     stats.entropy = ent.mean().item<double>();
     stats.uncertain_frac = (torch::minimum(prob, 1.0f - prob) > 0.01f).to(torch::kFloat32).mean().item<double>();
     return stats;
+}
+
+// ============================================================================
+// BiLOZO Implementation (Zero-Autograd Low-Rank Zeroth-Order Optimizer)
+// ============================================================================
+
+namespace {
+
+at::Generator make_seeded_generator(const torch::Device& device, uint64_t seed) {
+#ifdef BITORCH_WITH_CUDA
+    if (device.is_cuda()) {
+        auto gen = at::cuda::detail::createCUDAGenerator(device.index());
+        gen.set_current_seed(seed);
+        return gen;
+    }
+#endif
+    return at::detail::createCPUGenerator(seed);
+}
+
+} // anonymous namespace
+
+BiLOZO::BiLOZO(std::vector<torch::Tensor> params, BiLOZOOptions options)
+    : params_(std::move(params)), options_(options) {
+    V_.resize(params_.size());
+    M_.resize(params_.size());
+}
+
+bool BiLOZO::use_low_rank(const torch::Tensor& p) const {
+    const int64_t r = options_.rank();
+    return r > 0 && p.dim() == 2 && std::min(p.size(0), p.size(1)) >= r;
+}
+
+void BiLOZO::ensure_state(bool resample_v) {
+    const int64_t r = options_.rank();
+    const double mom = options_.momentum();
+
+    for (size_t i = 0; i < params_.size(); ++i) {
+        const auto& p = params_[i];
+        auto opts = p.options();
+        if (use_low_rank(p)) {
+            const int64_t m = p.size(0);
+            const int64_t n = p.size(1);
+            if (!V_[i].defined() || resample_v) {
+                V_[i] = torch::randn({n, r}, opts);
+                if (mom > 0.0) {
+                    M_[i] = torch::zeros({m, r}, opts);
+                }
+            } else if (mom > 0.0 && !M_[i].defined()) {
+                M_[i] = torch::zeros({m, r}, opts);
+            }
+        } else {
+            if (mom > 0.0 && !M_[i].defined()) {
+                M_[i] = torch::zeros_like(p);
+            }
+        }
+    }
+}
+
+void BiLOZO::perturb_all(uint64_t sample_seed, double scale) {
+    const int64_t r = options_.rank();
+    const double inv_sqrt_r = (r > 0) ? (1.0 / std::sqrt(static_cast<double>(r))) : 1.0;
+
+    for (size_t i = 0; i < params_.size(); ++i) {
+        auto& p = params_[i];
+        auto gen = make_seeded_generator(p.device(), sample_seed + static_cast<uint64_t>(i + 1) * 1000003ULL);
+        if (use_low_rank(p)) {
+            auto U = torch::randn({p.size(0), r}, gen, p.options());
+            p.addmm_(U, V_[i].t(), 1.0, scale * inv_sqrt_r);
+        } else {
+            auto z = torch::randn(p.sizes(), gen, p.options());
+            p.add_(z, scale);
+        }
+    }
+}
+
+void BiLOZO::apply_update(uint64_t sample_seed, double g_proj) {
+    const int64_t r = options_.rank();
+    const double inv_sqrt_r = (r > 0) ? (1.0 / std::sqrt(static_cast<double>(r))) : 1.0;
+    const double lr = options_.lr();
+    const double wd = options_.weight_decay();
+    const double mom = options_.momentum();
+
+    for (size_t i = 0; i < params_.size(); ++i) {
+        auto& p = params_[i];
+        if (wd > 0.0) {
+            p.mul_(1.0 - lr * wd);
+        }
+        auto gen = make_seeded_generator(p.device(), sample_seed + static_cast<uint64_t>(i + 1) * 1000003ULL);
+        if (use_low_rank(p)) {
+            auto U = torch::randn({p.size(0), r}, gen, p.options());
+            U.mul_(g_proj * inv_sqrt_r);
+            if (mom > 0.0) {
+                M_[i].mul_(mom).add_(U, 1.0 - mom);
+                p.addmm_(M_[i], V_[i].t(), 1.0, -lr);
+            } else {
+                p.addmm_(U, V_[i].t(), 1.0, -lr);
+            }
+        } else {
+            auto z = torch::randn(p.sizes(), gen, p.options());
+            z.mul_(g_proj);
+            if (mom > 0.0) {
+                M_[i].mul_(mom).add_(z, 1.0 - mom);
+                p.add_(M_[i], -lr);
+            } else {
+                p.add_(z, -lr);
+            }
+        }
+    }
+}
+
+double BiLOZO::step(const std::function<double()>& closure) {
+    torch::NoGradGuard no_grad;
+
+    const bool resample_v = (step_count_ % options_.lazy_interval()) == 0;
+    ensure_state(resample_v);
+
+    const uint64_t sample_seed =
+        (static_cast<uint64_t>(options_.seed()) + static_cast<uint64_t>(step_count_) * 9973ULL) & 0x7FFFFFFFULL;
+    const double eps = options_.eps();
+
+    // Forward 1: theta + eps * Delta
+    perturb_all(sample_seed, +eps);
+    const double loss_pos = closure();
+
+    // Forward 2: theta - eps * Delta
+    perturb_all(sample_seed, -2.0 * eps);
+    const double loss_neg = closure();
+
+    // Restore theta
+    perturb_all(sample_seed, +eps);
+
+    double g_proj = (loss_pos - loss_neg) / (2.0 * eps);
+    const double clip = options_.grad_clip();
+    if (clip > 0.0) {
+        g_proj = std::clamp(g_proj, -clip, clip);
+    }
+
+    apply_update(sample_seed, g_proj);
+
+    ++step_count_;
+    last_proj_grad_ = g_proj;
+    return 0.5 * (loss_pos + loss_neg);
+}
+
+size_t BiLOZO::state_memory_bytes() const {
+    size_t total = 0;
+    for (const auto& t : V_) {
+        if (t.defined()) total += static_cast<size_t>(t.numel() * t.element_size());
+    }
+    for (const auto& t : M_) {
+        if (t.defined()) total += static_cast<size_t>(t.numel() * t.element_size());
+    }
+    return total;
 }
 
 } // namespace optim

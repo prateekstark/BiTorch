@@ -1,6 +1,7 @@
 #pragma once
 
 #include <torch/torch.h>
+#include <functional>
 #include <vector>
 
 namespace bitorch {
@@ -88,6 +89,53 @@ private:
     std::vector<torch::Tensor> m_real_, v_real_;
     BayesBiNN2Options options_;
     int64_t step_count_ = 0;
+};
+
+// ============================================================================
+// BiLOZO: Zero-Autograd Low-Rank Zeroth-Order Optimizer (C++ LibTorch)
+// ============================================================================
+
+struct BiLOZOOptions {
+    BiLOZOOptions(double lr = 3e-4) : lr_(lr) {}
+
+    TORCH_ARG(double, lr) = 3e-4;
+    TORCH_ARG(double, eps) = 1e-3;
+    TORCH_ARG(int64_t, rank) = 4;
+    TORCH_ARG(int64_t, lazy_interval) = 50;
+    TORCH_ARG(double, momentum) = 0.5;
+    TORCH_ARG(double, weight_decay) = 0.0;
+    TORCH_ARG(double, grad_clip) = 5.0;
+    TORCH_ARG(int64_t, seed) = 42;
+};
+
+/// Native C++ Low-Rank Zeroth-Order (LOZO) optimizer.
+/// Executes strictly under torch::NoGradGuard with in-place addmm_ perturbations
+/// (zero autograd graph, zero .grad tensors, zero full-matrix temporaries).
+class BiLOZO {
+public:
+    BiLOZO(std::vector<torch::Tensor> params, BiLOZOOptions options = BiLOZOOptions());
+
+    /// Run one zero-autograd step (2 forward passes). Returns estimated scalar loss.
+    double step(const std::function<double()>& closure);
+
+    BiLOZOOptions& options() { return options_; }
+    const std::vector<torch::Tensor>& parameters() const { return params_; }
+    int64_t step_count() const { return step_count_; }
+    double last_projected_grad() const { return last_proj_grad_; }
+    size_t state_memory_bytes() const;
+
+private:
+    bool use_low_rank(const torch::Tensor& p) const;
+    void ensure_state(bool resample_v);
+    void perturb_all(uint64_t sample_seed, double scale);
+    void apply_update(uint64_t sample_seed, double g_proj);
+
+    std::vector<torch::Tensor> params_;
+    std::vector<torch::Tensor> V_;
+    std::vector<torch::Tensor> M_;
+    BiLOZOOptions options_;
+    int64_t step_count_ = 0;
+    double last_proj_grad_ = 0.0;
 };
 
 } // namespace optim

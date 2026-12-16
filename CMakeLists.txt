@@ -203,3 +203,15 @@ if(BITORCH_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/c
         BUILD_RPATH "${CMAKE_BINARY_DIR}:${TORCH_INSTALL_PREFIX}/lib:${ENV_LIB_DIR}"
     )
 endif()
+
+# ============================================================================
+# C++ Examples
+# ============================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/cpp/train_100m_zero_autograd.cpp")
+    add_executable(train_100m_zero_autograd examples/cpp/train_100m_zero_autograd.cpp)
+    target_link_libraries(train_100m_zero_autograd PRIVATE bitorch_core ${TORCH_LIBRARIES})
+    target_link_options(train_100m_zero_autograd PRIVATE "-Wl,-rpath-link,${ENV_LIB_DIR}" "-Wl,-rpath-link,${TORCH_INSTALL_PREFIX}/lib")
+    set_target_properties(train_100m_zero_autograd PROPERTIES
+        BUILD_RPATH "${CMAKE_BINARY_DIR}:${TORCH_INSTALL_PREFIX}/lib:${ENV_LIB_DIR}"
+    )
+endif()

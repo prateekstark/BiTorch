@@ -78,26 +78,43 @@ def _cmd_distill(args: argparse.Namespace) -> None:
             text = f.read(args.max_data_chars)
         token_ids = torch.tensor(tok.encode(text).ids, dtype=torch.long)
 
+    # Hold out last 10% for validation when eval_every > 0
+    val_ids = None
+    train_ids = token_ids
+    if args.eval_every > 0 and token_ids.numel() > args.seq_len * 20:
+        split = int(token_ids.numel() * 0.9)
+        train_ids = token_ids[:split]
+        val_ids = token_ids[split:]
+
+    steps_lbl = "indefinite" if args.steps <= 0 else str(args.steps)
     print(
-        f"Distilling on {device} | method={args.method} | tokens={token_ids.numel():,} "
-        f"| steps={args.steps} | B={args.batch_size}, T={args.seq_len}"
+        f"Distilling on {device} | method={args.method} | train_tokens={train_ids.numel():,} "
+        f"| steps={steps_lbl} | B={args.batch_size}, T={args.seq_len}",
+        flush=True,
     )
     metrics = distill_1bit(
         model,
-        token_ids,
+        train_ids,
         steps=args.steps,
         batch_size=args.batch_size,
         seq_len=args.seq_len,
         lr=args.lr,
         method=args.method,
         log_every=args.log_every,
+        eval_every=args.eval_every,
+        val_token_ids=val_ids,
+        save_best_path=args.output if args.eval_every > 0 else None,
+        sample_prompt=args.sample_prompt,
+        sample_tokens=args.sample_tokens,
     )
-    model.save_bitorch(args.output)
+    if args.eval_every <= 0 or not os.path.exists(args.output):
+        model.save_bitorch(args.output)
     file_mb = os.path.getsize(args.output) / (1024 ** 2)
     print(
-        f"Saved distilled model to {args.output} ({file_mb:.2f} MB) | "
+        f"Best/final checkpoint at {args.output} ({file_mb:.2f} MB) | "
         f"loss: {metrics['initial_loss']:.4f} -> {metrics['final_loss']:.4f} | "
-        f"{metrics['tokens_per_sec']:.0f} tok/s"
+        f"{metrics['tokens_per_sec']:.0f} tok/s",
+        flush=True,
     )
 
 
@@ -177,11 +194,14 @@ def main(argv=None) -> None:
     p_dist.add_argument("--mode", default="w1a8", choices=["w1a8", "w1a32", "w1a1"])
     p_dist.add_argument("--method", default="lora", choices=["lora", "bayes", "lozo"])
     p_dist.add_argument("--lora-rank", type=int, default=8)
-    p_dist.add_argument("--steps", type=int, default=200)
+    p_dist.add_argument("--steps", type=int, default=200, help="Steps (0 = run indefinitely until stopped)")
     p_dist.add_argument("--batch-size", type=int, default=4)
     p_dist.add_argument("--seq-len", type=int, default=128)
     p_dist.add_argument("--lr", type=float, default=1e-3)
     p_dist.add_argument("--log-every", type=int, default=50)
+    p_dist.add_argument("--eval-every", type=int, default=0, help="Eval val loss, save best ckpt & sample every N steps")
+    p_dist.add_argument("--sample-prompt", default=None, help="Prompt for periodic sample generation")
+    p_dist.add_argument("--sample-tokens", type=int, default=48)
     p_dist.add_argument("--max-data-tokens", type=int, default=200000)
     p_dist.add_argument("--max-data-chars", type=int, default=500000)
     p_dist.add_argument("--device", default="auto")

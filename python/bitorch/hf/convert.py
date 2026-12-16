@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from typing import Callable, Dict, Optional, Sequence, Tuple
 import torch
@@ -108,22 +109,32 @@ def distill_1bit(
     kd_temperature: float = 2.0,
     kd_alpha: float = 0.5,
     log_every: int = 50,
+    eval_every: int = 0,
+    val_token_ids: Optional[torch.Tensor] = None,
+    save_best_path: Optional[str] = None,
+    sample_prompt: Optional[str] = None,
+    sample_tokens: int = 48,
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, float]:
     """Recover accuracy of a 1-bit student LM via SFT or Teacher-Student KD.
 
     Args:
         student: 1-bit student model (BitLlamaForCausalLM or converted HF model).
-        token_ids: 1D int64 tensor of calibration/training token IDs.
-        steps: Number of optimization steps.
+        token_ids: 1D int64 tensor of training token IDs.
+        steps: Number of optimization steps (0 = run indefinitely until interrupted).
         batch_size: Micro-batch size.
         seq_len: Sequence length per sample.
-        lr: Peak learning rate (cosine-decayed to 10%).
+        lr: Peak learning rate (cosine-decayed when steps > 0, constant when steps == 0).
         method: 'lora' (AdamW on LoRA+norms), 'bayes' (BayesBiNN2), or 'lozo' (zero-autograd BiLOZO).
         teacher: Optional full-precision teacher model for KL logit distillation.
         kd_temperature: Softmax temperature for KL distillation.
         kd_alpha: Weight on KL distillation loss (1 - kd_alpha on CE loss).
-        log_every: Print progress every N steps.
+        log_every: Print train progress every N steps.
+        eval_every: Evaluate val loss, save best checkpoint, and generate sample every N steps.
+        val_token_ids: Optional 1D int64 validation tokens (uses held-out slice if provided).
+        save_best_path: If set, atomically saves student via save_bitorch() on each new best val loss.
+        sample_prompt: Optional prompt string to generate a sample after each eval.
+        sample_tokens: Number of tokens to generate per sample.
     """
     if method not in ("lora", "bayes", "lozo"):
         raise ValueError(f"Unsupported distill method: {method}")
@@ -195,60 +206,135 @@ def distill_1bit(
         ) * (T * T)
         return (1.0 - kd_alpha) * ce + kd_alpha * kd
 
+    def _emit(msg: str) -> None:
+        if log_fn is not None:
+            log_fn(msg)
+        else:
+            print(msg, flush=True)
+
+    @torch.no_grad()
+    def _eval_val(n_batches: int = 8) -> float:
+        src = val_token_ids if (val_token_ids is not None and val_token_ids.numel() > seq_len + 1) else token_ids
+        was_train = student.training
+        student.eval()
+        total = 0.0
+        n_src = src.numel()
+        stride = max(1, (n_src - seq_len - 1) // max(n_batches, 1))
+        for b_idx in range(n_batches):
+            s = min(b_idx * stride, n_src - seq_len - 2)
+            xb_v = src[s : s + seq_len].unsqueeze(0).long().to(device)
+            yb_v = src[s + 1 : s + 1 + seq_len].unsqueeze(0).long().to(device)
+            logits_v = _extract_logits(student(xb_v))
+            total += float(F.cross_entropy(logits_v.reshape(-1, logits_v.size(-1)), yb_v.reshape(-1)).item())
+        if was_train:
+            student.train()
+        return total / max(n_batches, 1)
+
+    def _save_atomic(path: str) -> None:
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        student.save_bitorch(tmp_path)
+        os.replace(tmp_path, path)
+
+    @torch.no_grad()
+    def _generate_sample() -> None:
+        if not sample_prompt or not getattr(student, "tokenizer_json", None):
+            return
+        from tokenizers import Tokenizer
+        tok = Tokenizer.from_str(student.tokenizer_json)
+        was_train = student.training
+        student.eval()
+        ids_p = tok.encode(sample_prompt).ids or [student.config.bos_token_id]
+        inp = torch.tensor([ids_p], dtype=torch.long, device=device)
+        t_g = time.perf_counter()
+        out = student.generate(inp, max_new_tokens=sample_tokens, temperature=0.7, top_p=0.9)[0].tolist()
+        dt_g = time.perf_counter() - t_g
+        gen_ids = out[len(ids_p) :]
+        text = tok.decode(gen_ids, skip_special_tokens=True)
+        _emit(f"--- Sample ({len(gen_ids)} tok, {len(gen_ids)/max(dt_g,1e-6):.1f} tok/s) ---\n{text}\n---")
+        if was_train:
+            student.train()
+
     t0 = time.perf_counter()
     first_loss: Optional[float] = None
     last_loss: float = 0.0
+    best_val: float = float("inf")
     running = 0.0
     cnt = 0
+    step = 0
 
-    for step in range(1, steps + 1):
-        progress = step / float(steps)
-        sched = 0.1 + 0.45 * (1.0 + math.cos(math.pi * progress))
-        lr_now = lr * sched
+    if eval_every > 0:
+        best_val = _eval_val()
+        _emit(f"[Eval    0] val_loss={best_val:.4f} | val_ppl={math.exp(min(best_val, 20.0)):.2f} (baseline)")
 
-        xb, yb = sample_batch()
-        if method == "lozo":
-            for grp in opt.param_groups:
-                grp["lr"] = lr_now
-            loss_val = opt.step(lambda: compute_loss(xb, yb))
-        else:
-            if method == "bayes":
-                tau_now = 1.0 * (0.1 ** progress)
-                for m in student.modules():
-                    if isinstance(m, BayesBinaryLinear):
-                        m.tau = tau_now
-                opt.lr = lr_now
-                opt.lr_binary = lr_now * 5.0
+    try:
+        while steps <= 0 or step < steps:
+            step += 1
+            if steps > 0:
+                progress = step / float(steps)
+                sched = 0.1 + 0.45 * (1.0 + math.cos(math.pi * progress))
             else:
+                # Indefinite mode: gentle cosine floor or steady LR
+                sched = max(0.25, 0.5 * (1.0 + math.cos(math.pi * min(step / 2000.0, 1.0))))
+            lr_now = lr * sched
+
+            xb, yb = sample_batch()
+            if method == "lozo":
                 for grp in opt.param_groups:
                     grp["lr"] = lr_now
-            opt.zero_grad()
-            loss = compute_loss(xb, yb)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            opt.step()
-            loss_val = float(loss.item())
-
-        if first_loss is None:
-            first_loss = loss_val
-        last_loss = loss_val
-        running += loss_val
-        cnt += 1
-
-        if log_every > 0 and (step % log_every == 0 or step == steps):
-            avg = running / max(cnt, 1)
-            running, cnt = 0.0, 0
-            msg = f"[Distill {step:4d}/{steps}] loss={avg:.4f} | ppl={math.exp(min(avg, 20.0)):.2f} | lr={lr_now:.2e}"
-            if log_fn is not None:
-                log_fn(msg)
+                loss_val = opt.step(lambda: compute_loss(xb, yb))
             else:
-                print(msg, flush=True)
+                if method == "bayes":
+                    progress_b = min(1.0, step / float(max(steps, 1000)))
+                    tau_now = 1.0 * (0.1 ** progress_b)
+                    for m in student.modules():
+                        if isinstance(m, BayesBinaryLinear):
+                            m.tau = tau_now
+                    opt.lr = lr_now
+                    opt.lr_binary = lr_now * 5.0
+                else:
+                    for grp in opt.param_groups:
+                        grp["lr"] = lr_now
+                opt.zero_grad()
+                loss = compute_loss(xb, yb)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                opt.step()
+                loss_val = float(loss.item())
+
+            if first_loss is None:
+                first_loss = loss_val
+            last_loss = loss_val
+            running += loss_val
+            cnt += 1
+
+            if log_every > 0 and (step % log_every == 0 or (steps > 0 and step == steps)):
+                avg = running / max(cnt, 1)
+                running, cnt = 0.0, 0
+                step_lbl = f"{step:4d}/{steps}" if steps > 0 else f"{step:5d}"
+                _emit(f"[Distill {step_lbl}] loss={avg:.4f} | ppl={math.exp(min(avg, 20.0)):.2f} | lr={lr_now:.2e}")
+
+            if eval_every > 0 and (step % eval_every == 0):
+                val_loss = _eval_val()
+                val_ppl = math.exp(min(val_loss, 20.0))
+                tag = ""
+                if val_loss < best_val:
+                    best_val = val_loss
+                    if save_best_path is not None and hasattr(student, "save_bitorch"):
+                        _save_atomic(save_best_path)
+                        tag = f" *NEW BEST -> saved {save_best_path}*"
+                    else:
+                        tag = " *NEW BEST*"
+                _emit(f"[Eval {step:5d}] val_loss={val_loss:.4f} | val_ppl={val_ppl:.2f} | best={best_val:.4f}{tag}")
+                _generate_sample()
+    except KeyboardInterrupt:
+        _emit(f"\nInterrupted at step {step}; keeping best checkpoint (best_val={best_val:.4f}).")
 
     elapsed = time.perf_counter() - t0
     return {
         "initial_loss": first_loss or 0.0,
         "final_loss": last_loss,
-        "steps": float(steps),
+        "best_val_loss": best_val,
+        "steps": float(step),
         "elapsed_s": elapsed,
-        "tokens_per_sec": (steps * batch_size * seq_len) / max(elapsed, 1e-6),
+        "tokens_per_sec": (step * batch_size * seq_len) / max(elapsed, 1e-6),
     }

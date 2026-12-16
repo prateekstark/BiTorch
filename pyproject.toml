@@ -9,5 +9,11 @@ description = "High-Performance Binary Neural Network Library for C++ and PyTorc
 requires-python = ">=3.9"
 dependencies = ["torch"]
 
+[project.optional-dependencies]
+hf = ["huggingface_hub", "safetensors", "tokenizers"]
+
+[project.scripts]
+bitorch = "bitorch.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["python"]

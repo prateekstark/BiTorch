@@ -87,7 +87,23 @@ bitorch.freeze_model(lm)
 out = lm.generate(prompt, max_new_tokens=64, temperature=0.0)
 ```
 
-### 3. Binary-LoRA (Fine-Tune Large Models on 4 GB VRAM)
+### 3. 1-Bit Hugging Face CLI (`convert`, `distill`, `generate`, `serve`)
+
+Convert any Llama / SmolLM / Qwen2 / Mistral checkpoint directly from Hugging Face Hub into a single portable `.bitorch` 1-bit file, recover accuracy via LoRA / `BayesBiNN2` / zero-autograd `BiLOZO`, and serve it with an OpenAI-compatible HTTP API:
+
+```bash
+# Stream-pack HuggingFaceTB/SmolLM2-135M-Instruct (270 MB FP16 -> 69 MB .bitorch, 13.2 MB 1-bit linear)
+bitorch convert HuggingFaceTB/SmolLM2-135M-Instruct -o smollm2-1bit.bitorch --mode w1a8
+
+# Recover 1-bit accuracy on your calibration text (LoRA, BayesBiNN2, or zero-autograd BiLOZO)
+bitorch distill HuggingFaceTB/SmolLM2-135M-Instruct --data corpus.txt -o smollm2-distilled.bitorch --method lora --steps 200
+
+# Run local CPU/CUDA generation (24.4 tok/s on i7-8550U AVX2) or serve an OpenAI-compatible API
+bitorch generate smollm2-distilled.bitorch --prompt "Once upon a time" --max-tokens 64
+bitorch serve smollm2-distilled.bitorch --port 8000
+```
+
+### 4. Binary-LoRA (Fine-Tune Large Models on 4 GB VRAM)
 
 ```python
 import bitorch.nn as bnn
@@ -96,7 +112,7 @@ import bitorch.nn as bnn
 bnn.apply_binary_lora(model, rank=8, mode="w1a8", skip=("embed", "lm_head"))
 ```
 
-### 4. Native C++ (LibTorch)
+### 5. Native C++ (LibTorch)
 
 ```cpp
 #include <bitorch/bitorch.h>
@@ -126,6 +142,7 @@ int main() {
 | **Bayesian & STE** | `BayesBinaryLinear`, `BayesBinaryConv2d` (Gumbel-Sigmoid & LRT), `STEBinaryLinear`, `STEBinaryConv2d` | `BayesBinaryLinear` |
 | **Low-Memory Training** | `BinaryLoRALinear`, `apply_binary_lora`, `LOMOBop`, `Bop`, `BayesBiNN2`, `BiLOZO` (zero-autograd) | `Bop`, `BayesBiNN2` |
 | **Backprop-Free / FF** | `BiPEPITANetwork` (zero-autograd 1-bit), `BayesFFNetwork`, `DeltaSurpriseRetNetTrainer`, `PureBitHebbianFFNetwork`, `CwCompBinaryCNN` | `bop_flip_packed`, `hebbian_ff_bop_step` |
+| **HF 1-Bit Toolkit** | `bitorch.hf` (`BitLlamaForCausalLM`, `PackedBitLinear`, `quantize_model_1bit`, `distill_1bit`, `serve_bitorch`), `bitorch` CLI | — |
 | **Utilities** | `convert_model`, `freeze_model`, `save_packed` / `load_packed` (`.bitorch`), `model_memory_stats`, `BinaryTensor` | `BinaryTensor` |
 
 ---
@@ -197,7 +214,7 @@ pip install --no-build-isolation --no-deps -e .
 > **Conda + CUDA note**: If `nvcc` is inside a conda env or your system GCC is newer than what `nvcc` supports, pass:
 > `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<gcc-14>`
 
-### Run Tests (94 C++ + 170 Python)
+### Run Tests (94 C++ + 184 Python)
 
 ```bash
 ./build/test_bitorch_cpp

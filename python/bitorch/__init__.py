@@ -12,6 +12,7 @@ from . import functional
 from . import nn
 from . import optim
 from . import ff
+from . import hf
 from .checkpoint import save_packed, load_packed
 from .utils import (
     BinaryTensor,
@@ -35,6 +36,8 @@ __all__ = [
     "functional",
     "nn",
     "optim",
+    "ff",
+    "hf",
     "BinaryTensor",
     "backend_info",
     "convert_model",

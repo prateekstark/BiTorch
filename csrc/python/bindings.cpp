@@ -131,6 +131,16 @@ PYBIND11_MODULE(_C, m) {
           py::arg("bias") = c10::nullopt,
           "Fast inference-only BinaryConv2d with pre-packed 1-bit weights");
 
+    m.def("bop_flip_packed",
+          &bitorch::kernels::bop_flip_packed,
+          py::arg("w_packed"),
+          py::arg("momentum"),
+          py::arg("delta_w"),
+          py::arg("in_features"),
+          py::arg("gamma") = 0.05,
+          py::arg("threshold") = 1e-4,
+          "In-place 1-bit Bop bitwise XOR weight flipper (CPU & CUDA)");
+
     m.def("hebbian_ff_bop_step",
           &bitorch::kernels::hebbian_ff_bop_step,
           py::arg("x_pos"),

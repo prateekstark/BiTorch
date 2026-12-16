@@ -124,8 +124,8 @@ int main() {
 | **Core Layers** | `BinaryLinear`, `BinaryConv2d`, `RPReLU`, `BiRealBasicBlock`, `BinaryMLP`, `BinaryResNet` | `BinaryLinear`, `BinaryConv2d`, `RPReLU`, `BiRealBasicBlock` |
 | **Sequence Models** | `BinaryMultiheadAttention`, `BinaryTransformerBlock`, `BinaryTransformerEncoder`, `BinaryGPT`, `BinaryMultiScaleRetention`, `BinaryRetNetBlock`, `BinaryRetNetLM` | `BinaryTransformerBlock`, `BinaryRetNetBlock` |
 | **Bayesian & STE** | `BayesBinaryLinear`, `BayesBinaryConv2d` (Gumbel-Sigmoid & LRT), `STEBinaryLinear`, `STEBinaryConv2d` | `BayesBinaryLinear` |
-| **Low-Memory Training** | `BinaryLoRALinear`, `apply_binary_lora`, `LOMOBop`, `Bop`, `BayesBiNN2` | `Bop`, `BayesBiNN2` |
-| **Local / FF Training** | `BayesFFNetwork`, `DeltaSurpriseRetNetTrainer`, `PureBitHebbianFFNetwork` (zero-autograd C++/CUDA), `CwCompBinaryCNN` | `hebbian_ff_bop_step` |
+| **Low-Memory Training** | `BinaryLoRALinear`, `apply_binary_lora`, `LOMOBop`, `Bop`, `BayesBiNN2`, `BiLOZO` (zero-autograd) | `Bop`, `BayesBiNN2` |
+| **Backprop-Free / FF** | `BiPEPITANetwork` (zero-autograd 1-bit), `BayesFFNetwork`, `DeltaSurpriseRetNetTrainer`, `PureBitHebbianFFNetwork`, `CwCompBinaryCNN` | `bop_flip_packed`, `hebbian_ff_bop_step` |
 | **Utilities** | `convert_model`, `freeze_model`, `save_packed` / `load_packed` (`.bitorch`), `model_memory_stats`, `BinaryTensor` | `BinaryTensor` |
 
 ---
@@ -168,6 +168,14 @@ Hardware: **Intel Core i7-8550U** (4C/8T, AVX2 + POPCNT) and **NVIDIA GeForce 94
 | `BinaryLoRALinear` (537M params, 940MX) | ~8.0 GB (FP32 AdamW) | **146.6 MB** peak VRAM (`W1A8` + rank 8) | **55.9× less VRAM** |
 | `LOMOBop` (50.3M params, from-scratch) | 979.9 MB (AdamW) | **645.4 MB** peak VRAM | **1.52× less VRAM** |
 
+### Backprop-Free (Zero-Autograd) Training: `BiLOZO` & `BiPEPITANetwork`
+
+| Workload | Baseline | Zero-Autograd (`BiTorch`) | Notes |
+|---|---|---|---|
+| MNIST `784→512→256→10` (60k/10k, CUDA) | 97.93% (BP STE, 2.1 MB) | **88.18%** (`BiPEPITANetwork`, **72.4 KB**) | 29× smaller weights, single-pass inference |
+| TinyStories LM (`BinaryRetNetLM` + LoRA) | PPL 332.9 → 192.7 (BP, 155.8 MB) | **PPL 332.9 → 296.1** (`BiLOZO`, **86.9 MB**) | 0-autograd, 1-bit W1A8 frozen base |
+| 25M `BinaryRetNetLM` VRAM (`B=4, T=512`) | 1,188.6 MB (Backprop AdamW) | **148.2 MB** (`BiLOZO`, 0-autograd) | **8.02× less VRAM** (inference-level memory) |
+
 ---
 
 ## Build, Test & Reproduce
@@ -189,7 +197,7 @@ pip install --no-build-isolation --no-deps -e .
 > **Conda + CUDA note**: If `nvcc` is inside a conda env or your system GCC is newer than what `nvcc` supports, pass:
 > `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<gcc-14>`
 
-### Run Tests (94 C++ + 158 Python)
+### Run Tests (94 C++ + 170 Python)
 
 ```bash
 ./build/test_bitorch_cpp
@@ -204,6 +212,7 @@ python benchmarks/python/bench_vs_pytorch.py
 python benchmarks/python/bench_transformers_and_optimizers.py
 python benchmarks/python/bench_retnet.py
 python benchmarks/python/bench_systems_scale_and_realdata.py
+python benchmarks/python/bench_zero_backprop.py
 python benchmarks/python/exp_novel_ff_algorithms.py
 ```
 

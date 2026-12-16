@@ -130,3 +130,15 @@ def binary_conv2d_packed(
     return _C.binary_conv2d_packed(
         input, weight_packed, out_channels, kh, kw, sh, sw, ph, pw, dh, dw, alpha, bias
     )
+
+
+def bop_flip_packed(
+    w_packed: torch.Tensor,
+    momentum: torch.Tensor,
+    delta_w: torch.Tensor,
+    in_features: int,
+    gamma: float = 0.05,
+    threshold: float = 1e-4,
+) -> int:
+    """In-place 1-bit Bop XOR weight flipper (CPU & CUDA). Returns flipped bit count."""
+    return int(_C.bop_flip_packed(w_packed, momentum, delta_w, in_features, gamma, threshold))

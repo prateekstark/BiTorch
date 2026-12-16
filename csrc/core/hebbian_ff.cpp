@@ -55,6 +55,63 @@ int64_t bop_flip_packed_cpu(
 
 } // anonymous namespace
 
+int64_t bop_flip_packed(
+    torch::Tensor& w_packed,
+    torch::Tensor& momentum,
+    const torch::Tensor& delta_w,
+    int64_t in_features,
+    double gamma,
+    double threshold) {
+
+    torch::NoGradGuard no_grad;
+
+    TORCH_CHECK(w_packed.is_contiguous(), "bop_flip_packed requires contiguous w_packed");
+    TORCH_CHECK(w_packed.dim() == 2, "bop_flip_packed requires 2D w_packed [out_features, k_words]");
+    TORCH_CHECK(momentum.device() == w_packed.device() && delta_w.device() == w_packed.device(),
+                "bop_flip_packed: all tensors must be on the same device");
+
+    const int64_t N = w_packed.size(0);
+    TORCH_CHECK(momentum.dim() == 2 && momentum.size(0) == N && momentum.size(1) == in_features,
+                "bop_flip_packed: momentum must have shape [out_features, in_features]");
+    TORCH_CHECK(delta_w.dim() == 2 && delta_w.size(0) == N && delta_w.size(1) == in_features,
+                "bop_flip_packed: delta_w must have shape [out_features, in_features]");
+
+    auto mom_c = momentum.to(torch::kFloat32).contiguous();
+    auto dw_c = delta_w.to(torch::kFloat32).contiguous();
+
+    int64_t flips = 0;
+    if (w_packed.is_cuda()) {
+#ifdef BITORCH_WITH_CUDA
+        TORCH_CHECK(w_packed.scalar_type() == torch::kInt32,
+                    "bop_flip_packed: CUDA w_packed must be int32");
+        flips = bop_flip_packed_cuda(
+            reinterpret_cast<uint32_t*>(w_packed.data_ptr<int32_t>()),
+            mom_c.data_ptr<float>(),
+            dw_c.data_ptr<float>(),
+            N, in_features,
+            static_cast<float>(gamma),
+            static_cast<float>(threshold));
+#else
+        TORCH_CHECK(false, "BiTorch compiled without CUDA");
+#endif
+    } else {
+        TORCH_CHECK(w_packed.scalar_type() == torch::kInt64,
+                    "bop_flip_packed: CPU w_packed must be int64");
+        flips = bop_flip_packed_cpu(
+            reinterpret_cast<uint64_t*>(w_packed.data_ptr<int64_t>()),
+            mom_c.data_ptr<float>(),
+            dw_c.data_ptr<float>(),
+            N, in_features,
+            static_cast<float>(gamma),
+            static_cast<float>(threshold));
+    }
+
+    if (mom_c.data_ptr() != momentum.data_ptr()) {
+        momentum.copy_(mom_c);
+    }
+    return flips;
+}
+
 std::tuple<torch::Tensor, torch::Tensor, double, double, int64_t> hebbian_ff_bop_step(
     const torch::Tensor& x_pos,
     const torch::Tensor& x_neg,

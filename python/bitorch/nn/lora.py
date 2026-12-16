@@ -148,16 +148,22 @@ def apply_binary_lora(
     skip=("embed", "lm_head", "head"),
 ) -> nn.Module:
     """
-    Freeze all existing parameters and replace `nn.Linear` layers (outside `skip`)
-    with 1-bit packed `BinaryLoRALinear` layers (32x base weight reduction!).
+    Freeze all existing parameters and replace linear layers (nn.Linear,
+    BinaryLinear, STEBinaryLinear outside `skip`) with 1-bit packed
+    `BinaryLoRALinear` layers (32x base weight reduction!).
     """
+    from .linear import BinaryLinear
+    from .ste_layers import STEBinaryLinear
+
+    target_types = (nn.Linear, BinaryLinear, STEBinaryLinear)
+
     for p in model.parameters():
         p.requires_grad_(False)
 
     for name, mod in list(model.named_modules()):
         for cname, child in list(mod.named_children()):
             full = f"{name}.{cname}" if name else cname
-            if type(child) is nn.Linear and not any(s in full for s in skip):
+            if isinstance(child, target_types) and not any(s in full for s in skip):
                 blora = BinaryLoRALinear.from_linear(
                     child, rank=rank, lora_alpha=lora_alpha, mode=mode
                 )

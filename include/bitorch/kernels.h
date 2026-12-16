@@ -290,6 +290,17 @@ torch::Tensor bconv2d_forward_packed(
     const c10::optional<torch::Tensor>& alpha = c10::nullopt,
     const c10::optional<torch::Tensor>& bias = c10::nullopt);
 
+/// In-place 1-bit Bop bitwise XOR weight flipper (CPU & CUDA).
+/// Updates momentum <- (1 - gamma) * momentum + gamma * delta_w and flips
+/// bits in w_packed when |momentum| >= threshold and momentum * w_sign > 0.
+int64_t bop_flip_packed(
+    torch::Tensor& w_packed,
+    torch::Tensor& momentum,
+    const torch::Tensor& delta_w,
+    int64_t in_features,
+    double gamma,
+    double threshold);
+
 /// Zero-autograd Pure-Bit Hebbian-FF + in-place 1-bit Bop step (CPU & CUDA).
 /// Returns {next_pos_bin, next_neg_bin, g_pos_mean, g_neg_mean, num_flips}.
 std::tuple<torch::Tensor, torch::Tensor, double, double, int64_t> hebbian_ff_bop_step(

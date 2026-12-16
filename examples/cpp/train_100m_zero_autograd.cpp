@@ -531,6 +531,7 @@ int main(int argc, char** argv) {
     int64_t lazy_interval = 50;
     double momentum = 0.5;
     int64_t log_every = 50;
+    int64_t gen_every = 0;
     int64_t gen_tokens = 200;
     int64_t seed = 42;
     std::string mode_str = "w1a8";
@@ -557,6 +558,7 @@ int main(int argc, char** argv) {
         else if (arg == "--lazy-interval") lazy_interval = std::stoll(next_val(arg));
         else if (arg == "--momentum") momentum = std::stod(next_val(arg));
         else if (arg == "--log-every") log_every = std::stoll(next_val(arg));
+        else if (arg == "--gen-every") gen_every = std::stoll(next_val(arg));
         else if (arg == "--gen-tokens") gen_tokens = std::stoll(next_val(arg));
         else if (arg == "--seed") seed = std::stoll(next_val(arg));
         else if (arg == "--mode") mode_str = next_val(arg);
@@ -721,7 +723,8 @@ int main(int argc, char** argv) {
             running_loss = 0.0;
             accum_count = 0;
 
-            last_val_loss = eval_val_loss(model, val_ds, batch_size, seq_len, device);
+            const int64_t eval_bs = std::min<int64_t>(batch_size, 16);
+            last_val_loss = eval_val_loss(model, val_ds, eval_bs, seq_len, device);
             last_val_ppl = std::exp(std::min(last_val_loss, 20.0));
             const double tok_s = static_cast<double>(step * tokens_per_step) / elapsed;
             const double ms_step = (elapsed * 1000.0) / static_cast<double>(step);
@@ -734,6 +737,13 @@ int main(int argc, char** argv) {
                       << " | " << std::setw(5) << std::setprecision(1) << ms_step << " ms/step"
                       << " | " << std::setw(5) << std::setprecision(0) << tok_s << " tok/s"
                       << " | Peak VRAM = " << std::setprecision(1) << peak_mb << " MB\n"
+                      << std::flush;
+        }
+
+        if (is_char_mode && gen_every > 0 && gen_tokens > 0 && (step % gen_every == 0) && step < steps) {
+            std::cout << "\n--- Sample @ Step " << step << " (temp=0.8) ---\n"
+                      << generate_text(model, char_tok, "ROMEO:\n", gen_tokens, seq_len, 0.8, device)
+                      << "\n-----------------------------------------\n"
                       << std::flush;
         }
     }

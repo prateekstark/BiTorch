@@ -15,11 +15,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #ifdef BITORCH_WITH_CUDA
@@ -28,6 +34,38 @@
 #endif
 
 namespace {
+
+class MappedTokens {
+public:
+    explicit MappedTokens(const std::string& path) {
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) throw std::runtime_error("Failed to open token file: " + path);
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0) {
+            ::close(fd_);
+            throw std::runtime_error("Failed to stat token file: " + path);
+        }
+        size_bytes_ = static_cast<size_t>(st.st_size);
+        num_tokens_ = size_bytes_ / sizeof(uint16_t);
+        void* p = ::mmap(nullptr, size_bytes_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p == MAP_FAILED) {
+            ::close(fd_);
+            throw std::runtime_error("Failed to mmap token file: " + path);
+        }
+        data_ = static_cast<const uint16_t*>(p);
+    }
+    ~MappedTokens() {
+        if (data_ != nullptr) ::munmap(const_cast<uint16_t*>(data_), size_bytes_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    size_t size() const { return num_tokens_; }
+    const uint16_t* data() const { return data_; }
+private:
+    int fd_ = -1;
+    size_t size_bytes_ = 0;
+    size_t num_tokens_ = 0;
+    const uint16_t* data_ = nullptr;
+};
 
 struct CharTokenizer {
     std::vector<char> itos;
@@ -419,7 +457,10 @@ void reset_peak_cuda() {
 
 int main(int argc, char** argv) {
     std::string text_file = "/tmp/tinyshakespeare/input.txt";
+    std::string data_dir;
+    int64_t vocab_size_arg = 4096;
     int64_t steps = 1500;
+    double min_minutes = 0.0;
     int64_t batch_size = 32;
     int64_t seq_len = 128;
     int64_t d_model = 256;
@@ -432,6 +473,7 @@ int main(int argc, char** argv) {
     double tau_end = 0.1;
     int64_t log_every = 150;
     int64_t gen_every = 500;
+    int64_t save_every = 500;
     int64_t gen_tokens = 250;
     int64_t seed = 42;
     std::string save_ckpt;
@@ -444,7 +486,10 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--text-file") text_file = next_val(arg);
+        else if (arg == "--data-dir") data_dir = next_val(arg);
+        else if (arg == "--vocab-size") vocab_size_arg = std::stoll(next_val(arg));
         else if (arg == "--steps") steps = std::stoll(next_val(arg));
+        else if (arg == "--min-minutes") min_minutes = std::stod(next_val(arg));
         else if (arg == "--batch-size") batch_size = std::stoll(next_val(arg));
         else if (arg == "--seq-len") seq_len = std::stoll(next_val(arg));
         else if (arg == "--d-model") d_model = std::stoll(next_val(arg));
@@ -454,6 +499,7 @@ int main(int argc, char** argv) {
         else if (arg == "--lr-binary") lr_binary = std::stod(next_val(arg));
         else if (arg == "--log-every") log_every = std::stoll(next_val(arg));
         else if (arg == "--gen-every") gen_every = std::stoll(next_val(arg));
+        else if (arg == "--save-every") save_every = std::stoll(next_val(arg));
         else if (arg == "--gen-tokens") gen_tokens = std::stoll(next_val(arg));
         else if (arg == "--save-ckpt") save_ckpt = next_val(arg);
         else if (arg == "--load-ckpt") load_ckpt = next_val(arg);
@@ -464,13 +510,30 @@ int main(int argc, char** argv) {
     const bool use_cuda = torch::cuda::is_available();
     torch::Device device(use_cuda ? torch::kCUDA : torch::kCPU);
 
+    const bool is_bin_mode = !data_dir.empty();
     CharTokenizer tok;
-    auto tokens = tok.load_and_encode(text_file);
-    const int64_t vocab_size = static_cast<int64_t>(tok.itos.size());
-    const size_t n_train = (tokens.size() * 9) / 10;
-    const uint16_t* train_ptr = tokens.data();
-    const uint16_t* val_ptr = tokens.data() + n_train;
-    const size_t n_val = tokens.size() - n_train;
+    std::vector<uint16_t> text_tokens;
+    std::unique_ptr<MappedTokens> train_map, val_map;
+    const uint16_t* train_ptr = nullptr;
+    const uint16_t* val_ptr = nullptr;
+    size_t n_train = 0, n_val = 0;
+    int64_t vocab_size = vocab_size_arg;
+
+    if (is_bin_mode) {
+        train_map = std::make_unique<MappedTokens>(data_dir + "/train.bin");
+        val_map = std::make_unique<MappedTokens>(data_dir + "/val.bin");
+        train_ptr = train_map->data();
+        n_train = train_map->size();
+        val_ptr = val_map->data();
+        n_val = val_map->size();
+    } else {
+        text_tokens = tok.load_and_encode(text_file);
+        vocab_size = static_cast<int64_t>(tok.itos.size());
+        n_train = (text_tokens.size() * 9) / 10;
+        train_ptr = text_tokens.data();
+        val_ptr = text_tokens.data() + n_train;
+        n_val = text_tokens.size() - n_train;
+    }
 
     BayesRetNetLM model(
         vocab_size, d_model, n_layers, n_heads, /*v_factor=*/2, /*ffn_mult=*/2,
@@ -496,7 +559,9 @@ int main(int argc, char** argv) {
     }
 
     const int64_t bin_params = model.total_binary_params();
-    std::cout << "=== BiTorch Native C++ Block-Wise Local BayesBiNN 2.0 (TinyShakespeare) ===\n";
+    std::cout << "=== BiTorch Native C++ Block-Wise Local BayesBiNN 2.0 ===\n";
+    std::cout << "Dataset: " << (is_bin_mode ? data_dir : text_file)
+              << " | Train tokens: " << n_train << " | Val tokens: " << n_val << "\n";
     std::cout << "Device: " << (use_cuda ? "CUDA" : "CPU")
               << " | Arch: d=" << d_model << ", L=" << n_layers << ", H=" << n_heads
               << " | Vocab: " << vocab_size << "\n";
@@ -519,8 +584,12 @@ int main(int argc, char** argv) {
     double last_val = val0;
     auto t_start = std::chrono::steady_clock::now();
 
-    for (int64_t step = 1; step <= steps; ++step) {
-        const double progress = static_cast<double>(step) / static_cast<double>(steps);
+    int64_t step = 0;
+    while (true) {
+        const double elapsed_now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (step >= steps && elapsed_now >= min_minutes * 60.0) break;
+        ++step;
+        const double progress = std::min(1.0, static_cast<double>(step) / static_cast<double>(steps));
         const double sched = 0.1 + 0.45 * (1.0 + std::cos(M_PI * progress));
         // Anneal BayesBiNN2 temperature tau: tau_start -> tau_end, noise: 1.0 -> 0.1
         const double tau_now = tau_start * std::pow(tau_end / tau_start, progress);
@@ -585,8 +654,11 @@ int main(int argc, char** argv) {
                       << std::flush;
         }
 
-        if (gen_every > 0 && gen_tokens > 0 && (step % gen_every == 0) && step < steps) {
-            if (!save_ckpt.empty()) model.save_checkpoint(save_ckpt);
+        if (!save_ckpt.empty() && save_every > 0 && (step % save_every == 0)) {
+            model.save_checkpoint(save_ckpt);
+        }
+
+        if (!is_bin_mode && gen_every > 0 && gen_tokens > 0 && (step % gen_every == 0) && step < steps) {
             std::cout << "\n--- 1-bit MAP Sample @ Step " << step << " (temp=0.8) ---\n"
                       << generate_map_text(model, tok, "ROMEO:\n", gen_tokens, seq_len, 0.8, device)
                       << "\n----------------------------------------------\n"
@@ -603,18 +675,36 @@ int main(int argc, char** argv) {
     const double peak_mb = use_cuda ? get_peak_cuda_mb() : 0.0;
 
     std::cout << "\n========================================================================\n";
-    std::cout << "Finished " << steps << " steps (" << (steps * tokens_per_step) << " tokens) in "
-              << std::fixed << std::setprecision(1) << total_s << "s\n";
+    std::cout << "Finished " << step << " steps (" << (step * tokens_per_step) << " tokens) in "
+              << std::fixed << std::setprecision(1) << total_s << "s (" << (total_s / 60.0) << " min)\n";
     std::cout << "1-bit MAP Val Loss: " << std::setprecision(4) << val0 << " -> " << last_val
               << " | Val PPL: " << std::setprecision(2) << std::exp(val0)
               << " -> " << std::exp(last_val) << "\n";
     std::cout << "Peak GPU VRAM (O(1) depth): " << std::setprecision(1) << peak_mb << " MB\n";
     std::cout << "========================================================================\n";
 
-    if (gen_tokens > 0) {
+    if (!is_bin_mode && gen_tokens > 0) {
         std::cout << "\n--- Final 1-bit MAP Sample (temp=0.8) ---\n"
                   << generate_map_text(model, tok, "ROMEO:\n", gen_tokens, seq_len, 0.8, device)
                   << "\n-----------------------------------------\n";
+    } else if (is_bin_mode && gen_tokens > 0) {
+        torch::NoGradGuard ng;
+        model.set_schedule(/*tau=*/0.1, /*noise=*/0.0, /*mode=*/"map", /*training=*/false);
+        std::vector<int64_t> ids = {0}; // start from BOS/EOS token 0
+        for (int64_t i = 0; i < gen_tokens; ++i) {
+            int64_t start = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - seq_len);
+            int64_t len = static_cast<int64_t>(ids.size()) - start;
+            auto ctx = torch::empty({1, len}, torch::kInt64);
+            auto* cp = ctx.data_ptr<int64_t>();
+            for (int64_t j = 0; j < len; ++j) cp[j] = ids[static_cast<size_t>(start + j)];
+            auto logits = model.forward_eval(ctx.to(device));
+            auto last = logits.select(1, len - 1).squeeze(0);
+            auto probs = torch::softmax(last / 0.8f, 0);
+            ids.push_back(torch::multinomial(probs, 1).item<int64_t>());
+        }
+        std::cout << "\nGENERATED_IDS:";
+        for (int64_t id : ids) std::cout << " " << id;
+        std::cout << "\n";
     }
     return 0;
 }

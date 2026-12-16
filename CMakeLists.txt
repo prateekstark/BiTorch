@@ -215,3 +215,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/cpp/train_100m_zero_autograd.cpp
         BUILD_RPATH "${CMAKE_BINARY_DIR}:${TORCH_INSTALL_PREFIX}/lib:${ENV_LIB_DIR}"
     )
 endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/cpp/train_bayesbinn_shakespeare.cpp")
+    add_executable(train_bayesbinn_shakespeare examples/cpp/train_bayesbinn_shakespeare.cpp)
+    target_link_libraries(train_bayesbinn_shakespeare PRIVATE bitorch_core ${TORCH_LIBRARIES})
+    target_link_options(train_bayesbinn_shakespeare PRIVATE "-Wl,-rpath-link,${ENV_LIB_DIR}" "-Wl,-rpath-link,${TORCH_INSTALL_PREFIX}/lib")
+    set_target_properties(train_bayesbinn_shakespeare PROPERTIES
+        BUILD_RPATH "${CMAKE_BINARY_DIR}:${TORCH_INSTALL_PREFIX}/lib:${ENV_LIB_DIR}"
+    )
+endif()

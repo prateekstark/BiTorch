@@ -145,6 +145,19 @@ def distill_1bit(
     if teacher is not None:
         teacher.eval()
 
+    # Enable gradient checkpointing automatically on large models (>= 1B) to keep VRAM < 4 GB
+    if hasattr(student, "gradient_checkpointing") and hasattr(student, "config"):
+        if student.config.num_hidden_layers >= 24 and student.config.hidden_size >= 1024 and method != "lozo":
+            student.gradient_checkpointing = True
+
+    # Freeze embeddings/lm_head during LoRA/LOZO distillation so they consume zero optimizer state
+    if method in ("lora", "lozo"):
+        for n, p in student.named_parameters():
+            if "lora_" in n or "norm" in n:
+                p.requires_grad_(True)
+            else:
+                p.requires_grad_(False)
+
     trainable = [p for p in student.parameters() if p.requires_grad]
     if not trainable:
         for n, p in student.named_parameters():

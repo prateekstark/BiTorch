@@ -31,17 +31,22 @@ class BitLlamaConfig:
     num_hidden_layers: int = 30
     num_attention_heads: int = 9
     num_key_value_heads: int = 3
+    head_dim: int = 0         # 0 => hidden_size // num_attention_heads
     rms_norm_eps: float = 1e-5
     rope_theta: float = 10000.0
     max_position_embeddings: int = 2048
     tie_word_embeddings: bool = True
     attention_bias: bool = False
+    qk_norm: bool = False     # True for Qwen3 (per-head q_norm & k_norm)
     bos_token_id: int = 1
     eos_token_id: int = 2
     model_type: str = "llama"
     quant_mode: str = "w1a8"  # "w1a8" | "w1a32" | "w1a1"
     lora_rank: int = 0        # 0 = PackedBitLinear, >0 = BinaryLoRALinear
     lora_alpha: float = 16.0
+
+    def resolved_head_dim(self) -> int:
+        return self.head_dim if self.head_dim > 0 else (self.hidden_size // self.num_attention_heads)
 
     @classmethod
     def from_hf_dict(cls, d: dict, quant_mode: str = "w1a8", lora_rank: int = 0) -> "BitLlamaConfig":
@@ -52,21 +57,25 @@ class BitLlamaConfig:
         if isinstance(bos, list):
             bos = bos[0] if bos else 1
         n_heads = int(d.get("num_attention_heads", 8))
+        h_size = int(d.get("hidden_size", 576))
+        m_type = str(d.get("model_type", "llama"))
         return cls(
             vocab_size=int(d.get("vocab_size", 32000)),
-            hidden_size=int(d.get("hidden_size", 576)),
+            hidden_size=h_size,
             intermediate_size=int(d.get("intermediate_size", 1536)),
             num_hidden_layers=int(d.get("num_hidden_layers", 12)),
             num_attention_heads=n_heads,
             num_key_value_heads=int(d.get("num_key_value_heads", n_heads)),
+            head_dim=int(d.get("head_dim", h_size // n_heads)),
             rms_norm_eps=float(d.get("rms_norm_eps", 1e-5)),
             rope_theta=float(d.get("rope_theta", 10000.0)),
             max_position_embeddings=int(d.get("max_position_embeddings", 2048)),
             tie_word_embeddings=bool(d.get("tie_word_embeddings", True)),
-            attention_bias=bool(d.get("attention_bias", d.get("model_type") == "qwen2")),
+            attention_bias=bool(d.get("attention_bias", m_type == "qwen2")),
+            qk_norm=bool(d.get("qk_norm", m_type == "qwen3")),
             bos_token_id=int(bos) if bos is not None else 1,
             eos_token_id=int(eos) if eos is not None else 2,
-            model_type=str(d.get("model_type", "llama")),
+            model_type=m_type,
             quant_mode=quant_mode,
             lora_rank=lora_rank,
         )
@@ -141,13 +150,19 @@ class BitLlamaAttention(nn.Module):
         super().__init__()
         self.n_heads = cfg.num_attention_heads
         self.n_kv_heads = cfg.num_key_value_heads
-        self.head_dim = cfg.hidden_size // cfg.num_attention_heads
+        self.head_dim = cfg.resolved_head_dim()
         self.kv_groups = self.n_heads // self.n_kv_heads
 
         self.q_proj = _make_bit_linear(cfg.hidden_size, self.n_heads * self.head_dim, cfg.attention_bias, cfg, device=device)
         self.k_proj = _make_bit_linear(cfg.hidden_size, self.n_kv_heads * self.head_dim, cfg.attention_bias, cfg, device=device)
         self.v_proj = _make_bit_linear(cfg.hidden_size, self.n_kv_heads * self.head_dim, cfg.attention_bias, cfg, device=device)
         self.o_proj = _make_bit_linear(self.n_heads * self.head_dim, cfg.hidden_size, False, cfg, device=device)
+        if cfg.qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
+        else:
+            self.q_norm = None
+            self.k_norm = None
 
     def forward(
         self,
@@ -157,9 +172,15 @@ class BitLlamaAttention(nn.Module):
         kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         B, T, _ = x.shape
-        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim)
+        k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
 
         q = q * cos + _rotate_half(q) * sin
         k = k * cos + _rotate_half(k) * sin
@@ -228,7 +249,8 @@ class BitLlamaForCausalLM(nn.Module):
     def __init__(self, config: BitLlamaConfig, device=None):
         super().__init__()
         self.config = config
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        embed_dtype = torch.float16 if config.vocab_size >= 65536 else torch.float32
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=embed_dtype)
         self.layers = nn.ModuleList(
             [BitLlamaLayer(config, device=device) for _ in range(config.num_hidden_layers)]
         )
@@ -236,8 +258,9 @@ class BitLlamaForCausalLM(nn.Module):
         if config.tie_word_embeddings:
             self.lm_head = None
         else:
-            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False, dtype=embed_dtype)
         self.tokenizer_json: Optional[str] = None
+        self.gradient_checkpointing: bool = False
         if device is not None:
             self.to(device)
 
@@ -248,21 +271,31 @@ class BitLlamaForCausalLM(nn.Module):
     ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
         _, T = input_ids.shape
         offset = kv_caches[0][0].shape[2] if (kv_caches is not None and len(kv_caches) > 0) else 0
-        x = self.embed_tokens(input_ids)
-        head_dim = self.config.hidden_size // self.config.num_attention_heads
+        x = self.embed_tokens(input_ids).float()
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled() and not x.requires_grad:
+            x = x.detach().requires_grad_(True)
+        head_dim = self.config.resolved_head_dim()
         cos, sin = _rope_cos_sin(T, offset, head_dim, self.config.rope_theta, x.device, x.dtype)
 
         new_caches: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for i, layer in enumerate(self.layers):
             cache_i = kv_caches[i] if kv_caches is not None else None
-            x, c_i = layer(x, cos, sin, cache_i)
-            new_caches.append(c_i)
+            if self.gradient_checkpointing and self.training and cache_i is None and torch.is_grad_enabled():
+                x = torch.utils.checkpoint.checkpoint(
+                    lambda h, _l=layer: _l(h, cos, sin, None)[0],
+                    x,
+                    use_reentrant=False,
+                )
+            else:
+                x, c_i = layer(x, cos, sin, cache_i)
+                new_caches.append(c_i)
 
         x = self.norm(x)
         if self.lm_head is None:
-            logits = F.linear(x, self.embed_tokens.weight)
+            w = self.embed_tokens.weight
+            logits = F.linear(x.to(w.dtype), w).float()
         else:
-            logits = self.lm_head(x)
+            logits = self.lm_head(x.to(self.lm_head.weight.dtype)).float()
         return logits, new_caches
 
     @torch.no_grad()
@@ -375,6 +408,9 @@ class BitLlamaForCausalLM(nn.Module):
         for i, layer in enumerate(self.layers):
             sd[f"layers.{i}.input_layernorm.weight"] = layer.input_layernorm.weight.detach().cpu().half()
             sd[f"layers.{i}.post_attention_layernorm.weight"] = layer.post_attention_layernorm.weight.detach().cpu().half()
+            if layer.self_attn.q_norm is not None:
+                sd[f"layers.{i}.self_attn.q_norm.weight"] = layer.self_attn.q_norm.weight.detach().cpu().half()
+                sd[f"layers.{i}.self_attn.k_norm.weight"] = layer.self_attn.k_norm.weight.detach().cpu().half()
 
         payload = {
             "format": "bitorch-hf-v1",
@@ -399,13 +435,16 @@ class BitLlamaForCausalLM(nn.Module):
         model.tokenizer_json = payload.get("tokenizer_json")
 
         with torch.no_grad():
-            model.embed_tokens.weight.copy_(sd["embed_tokens.weight"].float())
+            model.embed_tokens.weight.copy_(sd["embed_tokens.weight"].to(model.embed_tokens.weight.dtype))
             model.norm.weight.copy_(sd["norm.weight"].float())
             if model.lm_head is not None and "lm_head.weight" in sd:
-                model.lm_head.weight.copy_(sd["lm_head.weight"].float())
+                model.lm_head.weight.copy_(sd["lm_head.weight"].to(model.lm_head.weight.dtype))
             for i, layer in enumerate(model.layers):
                 layer.input_layernorm.weight.copy_(sd[f"layers.{i}.input_layernorm.weight"].float())
                 layer.post_attention_layernorm.weight.copy_(sd[f"layers.{i}.post_attention_layernorm.weight"].float())
+                if layer.self_attn.q_norm is not None:
+                    layer.self_attn.q_norm.weight.copy_(sd[f"layers.{i}.self_attn.q_norm.weight"].float())
+                    layer.self_attn.k_norm.weight.copy_(sd[f"layers.{i}.self_attn.k_norm.weight"].float())
 
             for name, mod in model.named_modules():
                 if isinstance(mod, (PackedBitLinear, BinaryLoRALinear)):
@@ -460,9 +499,11 @@ class BitLlamaForCausalLM(nn.Module):
                 for k in f.keys():
                     key_to_file[k] = sf
 
-        # Detect attention bias automatically if present in checkpoint
+        # Detect attention bias & Qwen3 qk_norm automatically if present in checkpoint
         if "model.layers.0.self_attn.q_proj.bias" in key_to_file:
             cfg.attention_bias = True
+        if "model.layers.0.self_attn.q_norm.weight" in key_to_file:
+            cfg.qk_norm = True
 
         # Construct model shell on CPU first, then stream-pack each weight tensor
         model = cls(cfg, device="cpu")
@@ -477,10 +518,10 @@ class BitLlamaForCausalLM(nn.Module):
                 return handles[key_to_file[key]].get_tensor(key).float()
 
             with torch.no_grad():
-                model.embed_tokens.weight.copy_(get_tensor("model.embed_tokens.weight"))
+                model.embed_tokens.weight.copy_(get_tensor("model.embed_tokens.weight").to(model.embed_tokens.weight.dtype))
                 model.norm.weight.copy_(get_tensor("model.norm.weight"))
                 if model.lm_head is not None and "lm_head.weight" in key_to_file:
-                    model.lm_head.weight.copy_(get_tensor("lm_head.weight"))
+                    model.lm_head.weight.copy_(get_tensor("lm_head.weight").to(model.lm_head.weight.dtype))
 
                 proj_map = [
                     ("self_attn.q_proj", lambda l: l.self_attn.q_proj),
@@ -496,6 +537,9 @@ class BitLlamaForCausalLM(nn.Module):
                     prefix = f"model.layers.{i}"
                     layer.input_layernorm.weight.copy_(get_tensor(f"{prefix}.input_layernorm.weight"))
                     layer.post_attention_layernorm.weight.copy_(get_tensor(f"{prefix}.post_attention_layernorm.weight"))
+                    if layer.self_attn.q_norm is not None:
+                        layer.self_attn.q_norm.weight.copy_(get_tensor(f"{prefix}.self_attn.q_norm.weight"))
+                        layer.self_attn.k_norm.weight.copy_(get_tensor(f"{prefix}.self_attn.k_norm.weight"))
 
                     for suffix, getter in proj_map:
                         mod = getter(layer)

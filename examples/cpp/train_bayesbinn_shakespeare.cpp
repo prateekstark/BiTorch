@@ -304,6 +304,44 @@ struct BayesRetNetLM {
         for (const auto& b : blocks) total += b->binary_param_count();
         return total;
     }
+
+    std::vector<torch::Tensor> all_state_tensors() {
+        std::vector<torch::Tensor> ts;
+        ts.push_back(embed_w);
+        for (auto& b : blocks) {
+            for (auto* l : b->bayes_layers) {
+                ts.push_back((*l)->lam);
+                ts.push_back((*l)->alpha);
+            }
+            ts.push_back(b->norm1_w);
+            ts.push_back(b->norm2_w);
+            ts.push_back(b->gn_w);
+            ts.push_back(b->head_norm_w);
+            ts.push_back(b->local_head_w);
+            ts.push_back(b->local_head_b);
+        }
+        return ts;
+    }
+
+    void save_checkpoint(const std::string& path) {
+        torch::NoGradGuard ng;
+        std::vector<torch::Tensor> cpu_ts;
+        for (const auto& t : all_state_tensors()) cpu_ts.push_back(t.detach().cpu());
+        torch::save(cpu_ts, path);
+    }
+
+    void load_checkpoint(const std::string& path) {
+        torch::NoGradGuard ng;
+        std::vector<torch::Tensor> loaded;
+        torch::load(loaded, path);
+        auto dst = all_state_tensors();
+        if (loaded.size() != dst.size()) {
+            throw std::runtime_error("Checkpoint tensor count mismatch");
+        }
+        for (size_t i = 0; i < dst.size(); ++i) {
+            dst[i].copy_(loaded[i].to(dst[i].device()));
+        }
+    }
 };
 
 double eval_map_loss(
@@ -396,6 +434,8 @@ int main(int argc, char** argv) {
     int64_t gen_every = 500;
     int64_t gen_tokens = 250;
     int64_t seed = 42;
+    std::string save_ckpt;
+    std::string load_ckpt;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -415,6 +455,8 @@ int main(int argc, char** argv) {
         else if (arg == "--log-every") log_every = std::stoll(next_val(arg));
         else if (arg == "--gen-every") gen_every = std::stoll(next_val(arg));
         else if (arg == "--gen-tokens") gen_tokens = std::stoll(next_val(arg));
+        else if (arg == "--save-ckpt") save_ckpt = next_val(arg);
+        else if (arg == "--load-ckpt") load_ckpt = next_val(arg);
         else if (arg == "--seed") seed = std::stoll(next_val(arg));
     }
 
@@ -433,6 +475,11 @@ int main(int argc, char** argv) {
     BayesRetNetLM model(
         vocab_size, d_model, n_layers, n_heads, /*v_factor=*/2, /*ffn_mult=*/2,
         seq_len, lam_init, tau_start, device);
+
+    if (!load_ckpt.empty()) {
+        model.load_checkpoint(load_ckpt);
+        std::cout << "Loaded checkpoint from " << load_ckpt << "\n";
+    }
 
     // One independent BayesBiNN2 optimizer per block (ZERO global backprop across layers!)
     std::vector<std::unique_ptr<bitorch::optim::BayesBiNN2>> block_opts;
@@ -539,11 +586,17 @@ int main(int argc, char** argv) {
         }
 
         if (gen_every > 0 && gen_tokens > 0 && (step % gen_every == 0) && step < steps) {
+            if (!save_ckpt.empty()) model.save_checkpoint(save_ckpt);
             std::cout << "\n--- 1-bit MAP Sample @ Step " << step << " (temp=0.8) ---\n"
                       << generate_map_text(model, tok, "ROMEO:\n", gen_tokens, seq_len, 0.8, device)
                       << "\n----------------------------------------------\n"
                       << std::flush;
         }
+    }
+
+    if (!save_ckpt.empty()) {
+        model.save_checkpoint(save_ckpt);
+        std::cout << "Saved checkpoint to " << save_ckpt << "\n";
     }
 
     const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

@@ -10,7 +10,7 @@ requires-python = ">=3.9"
 dependencies = ["torch"]
 
 [project.optional-dependencies]
-hf = ["huggingface_hub", "safetensors", "tokenizers"]
+hf = ["huggingface_hub", "safetensors", "tokenizers<1"]
 
 [project.scripts]
 bitorch = "bitorch.cli:main"

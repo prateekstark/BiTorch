@@ -21,7 +21,7 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install pytest numpy
+          pip install pytest numpy "tokenizers<1"
 
       - name: Configure and Build BiTorch (C++ & Python)
         run: |

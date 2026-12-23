@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 
 from . import functional as BF
+from .nn._packed import reads_child_weights_directly, replace_child, symmetric_padding
 from .nn.linear import BinaryLinear
 from .nn.conv import BinaryConv2d
 from .nn.bayes import BayesBinaryLinear, BayesBinaryConv2d, BayesBinaryMixin
@@ -113,34 +114,53 @@ def convert_model(
 
     By default (`keep_first_last=True`), keeps the very first and very last
     Linear/Conv2d layers in FP32 following standard BNN accuracy best practices.
+
+    Layers BiTorch cannot represent (grouped, non-zero padding modes, asymmetric 'same'
+    padding) and `nn.MultiheadAttention` projections, whose weights are read without
+    calling the layer, stay in FP32. If `model` itself is a Linear/Conv2d, use the return value.
     """
     if not inplace:
         import copy
         model = copy.deepcopy(model)
 
-    candidates = []
-    for name, mod in model.named_modules():
-        if isinstance(mod, nn.Linear) or (isinstance(mod, nn.Conv2d) and mod.groups == 1):
-            candidates.append((name, mod))
+    def convertible(mod: nn.Module) -> bool:
+        if isinstance(mod, _ALL_BINARY_MODULES):
+            return False
+        if isinstance(mod, nn.Conv2d):
+            return (
+                mod.groups == 1
+                and mod.padding_mode == "zeros"
+                and symmetric_padding(mod.padding, mod.kernel_size, mod.stride, mod.dilation) is not None
+            )
+        return isinstance(mod, nn.Linear)
 
-    if keep_first_last and len(candidates) >= 2:
-        skip = {candidates[0][0], candidates[-1][0]}
-    else:
-        skip = set()
-
-    for name, mod in candidates:
-        if name in skip:
-            continue
+    def convert(mod: nn.Module) -> nn.Module:
         if isinstance(mod, nn.Linear):
-            new_mod = BinaryLinear.from_linear(mod, weight_scale=weight_scale, ste=ste)
-        else:
-            new_mod = BinaryConv2d.from_conv2d(mod, weight_scale=weight_scale, ste=ste)
+            return BinaryLinear.from_linear(mod, weight_scale=weight_scale, ste=ste)
+        return BinaryConv2d.from_conv2d(mod, weight_scale=weight_scale, ste=ste)
 
-        parts = name.split(".")
-        parent = model
-        for p in parts[:-1]:
-            parent = getattr(parent, p)
-        setattr(parent, parts[-1], new_mod)
+    if convertible(model):
+        return convert(model)
+
+    # A layer shared between several parents is converted once and stays shared.
+    slots = [
+        (parent, name, child)
+        for parent in model.modules()
+        if not reads_child_weights_directly(parent)
+        for name, child in parent._modules.items()  # named_children() hides duplicates
+        if child is not None and convertible(child)
+    ]
+    slot_ids = {id(child) for _, _, child in slots}
+    order = [id(m) for m in model.modules() if id(m) in slot_ids]
+    skip = {order[0], order[-1]} if keep_first_last and len(order) >= 2 else set()
+
+    converted = {}
+    for parent, name, child in slots:
+        if id(child) in skip:
+            continue
+        if id(child) not in converted:
+            converted[id(child)] = convert(child)
+        replace_child(parent, name, converted[id(child)])
 
     return model
 

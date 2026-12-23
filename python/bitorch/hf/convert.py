@@ -10,7 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..nn.bayes import BayesBinaryLinear
+from ..nn._packed import reads_child_weights_directly, replace_child
+from ..nn.bayes import BayesBinaryLinear, binary_mode
 from ..nn.lora import BinaryLoRALinear
 from ..optim.bayesbinn import BayesBiNN2
 from ..optim.lozo import BiLOZO
@@ -48,7 +49,7 @@ def quantize_model_1bit(
             full = f"{name}.{cname}" if name else cname
             if not isinstance(child, nn.Linear):
                 continue
-            if any(s in full for s in skip):
+            if reads_child_weights_directly(mod) or any(s in full for s in skip):
                 continue
 
             if method == "packed":
@@ -75,7 +76,7 @@ def quantize_model_1bit(
                     if child.bias is not None and new_mod.bias is not None:
                         new_mod.bias.copy_(child.bias.detach().float())
 
-            setattr(mod, cname, new_mod)
+            replace_child(mod, cname, new_mod)
 
     if method == "lora":
         for p in model.parameters():
@@ -156,6 +157,23 @@ def distill_1bit(
     if teacher is not None:
         teacher.eval()
 
+    # BayesBiNN2 trains weight posteriors, so give already-packed layers a latent to train.
+    packed_modes: Dict[str, str] = {}
+    if method == "bayes":
+        for name, mod in list(student.named_modules()):
+            for cname, child in list(mod.named_children()):
+                if isinstance(child, PackedBitLinear):
+                    packed_modes[f"{name}.{cname}" if name else cname] = child.mode
+                    replace_child(mod, cname, child.to_bayes())
+        if not any(isinstance(m, BayesBinaryLinear) for m in student.modules()):
+            raise ValueError(
+                "method='bayes' needs PackedBitLinear or BayesBinaryLinear layers "
+                "(see quantize_model_1bit(..., method='bayes'))"
+            )
+        if packed_modes:  # like LoRA: keep (possibly FP16) embeddings and head frozen
+            for n, p in student.named_parameters():
+                p.requires_grad_("embed" not in n and "head" not in n)
+
     # Enable gradient checkpointing automatically on large models (>= 1B) to keep VRAM < 4 GB
     if hasattr(student, "gradient_checkpointing") and hasattr(student, "config"):
         if student.config.num_hidden_layers >= 24 and student.config.hidden_size >= 1024 and method != "lozo":
@@ -182,9 +200,7 @@ def distill_1bit(
         opt = BiLOZO(trainable, lr=lr, eps=1e-3, rank=4, lazy_interval=50, momentum=0.5, grad_clip=5.0)
         student.eval()
     elif method == "bayes":
-        bin_p = [p for n, p in student.named_parameters() if p.requires_grad and n.endswith(".lam")]
-        real_p = [p for n, p in student.named_parameters() if p.requires_grad and not n.endswith(".lam")]
-        opt = BayesBiNN2(bin_p, real_p, lr=lr, lr_binary=lr * 5.0)
+        opt = BayesBiNN2.from_model(student, lr=lr, lr_binary=lr * 5.0)
         student.train()
     else:
         opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
@@ -224,7 +240,8 @@ def distill_1bit(
             s = min(b_idx * stride, n_src - seq_len - 2)
             xb_v = src[s : s + seq_len].unsqueeze(0).long().to(device)
             yb_v = src[s + 1 : s + 1 + seq_len].unsqueeze(0).long().to(device)
-            logits_v = _extract_logits(student(xb_v))
+            with binary_mode(student, "map"):  # score the bits that get saved, not a sample
+                logits_v = _extract_logits(student(xb_v))
             total += float(F.cross_entropy(logits_v.reshape(-1, logits_v.size(-1)), yb_v.reshape(-1)).item())
         if was_train:
             student.train()
@@ -246,7 +263,8 @@ def distill_1bit(
         ids_p = tok.encode(sample_prompt).ids or [student.config.bos_token_id]
         inp = torch.tensor([ids_p], dtype=torch.long, device=device)
         t_g = time.perf_counter()
-        out = student.generate(inp, max_new_tokens=sample_tokens, temperature=0.7, top_p=0.9)[0].tolist()
+        with binary_mode(student, "map"):
+            out = student.generate(inp, max_new_tokens=sample_tokens, temperature=0.7, top_p=0.9)[0].tolist()
         dt_g = time.perf_counter() - t_g
         gen_ids = out[len(ids_p) :]
         text = tok.decode(gen_ids, skip_special_tokens=True)
@@ -289,8 +307,8 @@ def distill_1bit(
                     for m in student.modules():
                         if isinstance(m, BayesBinaryLinear):
                             m.tau = tau_now
-                    opt.lr = lr_now
-                    opt.lr_binary = lr_now * 5.0
+                    for grp in opt.param_groups:
+                        grp["lr"] = lr_now * (5.0 if grp["binary"] else 1.0)
                 else:
                     for grp in opt.param_groups:
                         grp["lr"] = lr_now
@@ -330,6 +348,10 @@ def distill_1bit(
         _emit(f"\nInterrupted at step {step}; keeping best checkpoint (best_val={best_val:.4f}).")
 
     elapsed = time.perf_counter() - t0
+    for full, mode in packed_modes.items():
+        parent, _, cname = full.rpartition(".")
+        mod = student.get_submodule(parent)
+        replace_child(mod, cname, PackedBitLinear.from_linear(getattr(mod, cname), mode=mode))
     return {
         "initial_loss": first_loss or 0.0,
         "final_loss": last_loss,

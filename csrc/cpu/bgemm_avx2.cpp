@@ -1,15 +1,9 @@
 #include "bitorch/kernels.h"
+#include "panel_avx2.h"
 
 #include <algorithm>
 #include <cstdint>
-
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
-#if defined(__POPCNT__)
-#include <nmmintrin.h>
-#endif
+#include <type_traits>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -20,224 +14,220 @@ namespace kernels {
 
 namespace {
 
-static inline int32_t popcnt64(uint64_t x) {
-#if defined(__POPCNT__)
-    return static_cast<int32_t>(_mm_popcnt_u64(x));
-#else
-    return __builtin_popcountll(x);
-#endif
+inline float scaled(int32_t diff, float K, const float* alpha, const float* bias, int64_t n) {
+    return (K - 2.0f * static_cast<float>(diff)) * (alpha ? alpha[n] : 1.0f) + (bias ? bias[n] : 0.0f);
 }
 
 #if defined(__AVX2__)
-// Vectorized 256-bit popcount using vpshufb nibble lookup (4x uint64_t = 256 bits)
-static inline __m256i popcnt256_lookup(__m256i v, __m256i lookup, __m256i low_mask) {
-    __m256i lo = _mm256_and_si256(v, low_mask);
-    __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
-    __m256i pop_lo = _mm256_shuffle_epi8(lookup, lo);
-    __m256i pop_hi = _mm256_shuffle_epi8(lookup, hi);
-    return _mm256_sad_epu8(_mm256_add_epi8(pop_lo, pop_hi), _mm256_setzero_si256());
+
+inline __m256i nibble_popcount_table() {
+    return _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
 }
 
-// Carry-Save Adder (CSA) for Harley-Seal AVX2 popcount
-static inline void csa256(__m256i& h, __m256i& l, __m256i a, __m256i b, __m256i c) {
-    __m256i u = _mm256_xor_si256(a, b);
+inline __m256i popcnt256(__m256i v) {
+    const __m256i table = nibble_popcount_table();
+    const __m256i low = _mm256_set1_epi8(0x0F);
+    const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(v, low));
+    const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(v, 4), low));
+    return _mm256_sad_epu8(_mm256_add_epi8(lo, hi), _mm256_setzero_si256());
+}
+
+/// Carry-save adder: a + b + c = 2 * h + l, bitwise.
+inline void csa(__m256i& h, __m256i& l, __m256i a, __m256i b, __m256i c) {
+    const __m256i u = _mm256_xor_si256(a, b);
     h = _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(u, c));
     l = _mm256_xor_si256(u, c);
 }
 
-static inline int32_t hsum_epi64(__m256i v) {
-    __m128i lo = _mm256_castsi256_si128(v);
-    __m128i hi = _mm256_extracti128_si256(v, 1);
-    __m128i sum = _mm_add_epi64(lo, hi);
-    int64_t s0 = _mm_cvtsi128_si64(sum);
-    int64_t s1 = _mm_extract_epi64(sum, 1);
-    return static_cast<int32_t>(s0 + s1);
+/// popcount(a ^ b) with a Harley-Seal carry-save tree. Needs no weight re-layout, so it is
+/// the better choice when only one or two rows of A would share an interleaved panel.
+inline int32_t xor_popcount(const uint64_t* a, const uint64_t* b, int64_t words) {
+    const auto load = [&](int64_t i) {
+        return _mm256_xor_si256(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    };
+    __m256i total = _mm256_setzero_si256();
+    int64_t k = 0;
+    if (words >= 32) {
+        __m256i ones = _mm256_setzero_si256(), twos = ones, fours = ones;
+        for (; k + 32 <= words; k += 32) {
+            __m256i twos_a, twos_b, fours_a, fours_b, eights;
+            csa(twos_a, ones, ones, load(k), load(k + 4));
+            csa(twos_b, ones, ones, load(k + 8), load(k + 12));
+            csa(fours_a, twos, twos, twos_a, twos_b);
+            csa(twos_a, ones, ones, load(k + 16), load(k + 20));
+            csa(twos_b, ones, ones, load(k + 24), load(k + 28));
+            csa(fours_b, twos, twos, twos_a, twos_b);
+            csa(eights, fours, fours, fours_a, fours_b);
+            total = _mm256_add_epi64(total, popcnt256(eights));
+        }
+        total = _mm256_slli_epi64(total, 3);
+        total = _mm256_add_epi64(total, _mm256_slli_epi64(popcnt256(fours), 2));
+        total = _mm256_add_epi64(total, _mm256_slli_epi64(popcnt256(twos), 1));
+        total = _mm256_add_epi64(total, popcnt256(ones));
+    }
+    for (; k + 4 <= words; k += 4) total = _mm256_add_epi64(total, popcnt256(load(k)));
+    const __m128i s = _mm_add_epi64(_mm256_castsi256_si128(total), _mm256_extracti128_si256(total, 1));
+    int64_t acc = _mm_cvtsi128_si64(s) + _mm_extract_epi64(s, 1);
+    for (; k < words; ++k) acc += __builtin_popcountll(a[k] ^ b[k]);
+    return static_cast<int32_t>(acc);
 }
 
-// Compute XOR-popcount of two uint64_t arrays of length K_words using AVX2 Harley-Seal CSA
-// Processes 32 uint64_t (2048 bits) per Harley-Seal iteration -> ~3-4x faster than scalar popcnt!
-static inline int32_t xnor_popcnt_vec_avx2(
-    const uint64_t* __restrict__ a,
-    const uint64_t* __restrict__ b,
-    int64_t K_words) {
-    int64_t k = 0;
-    const __m256i lookup = _mm256_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-    const __m256i low_mask = _mm256_set1_epi8(0x0F);
-
-    __m256i total = _mm256_setzero_si256();
-
-    // Harley-Seal 16-vector (64 uint64_t = 4096 bits) loop when K_words >= 32
-    if (K_words >= 32) {
-        __m256i ones = _mm256_setzero_si256();
-        __m256i twos = _mm256_setzero_si256();
-        __m256i fours = _mm256_setzero_si256();
-        __m256i eights = _mm256_setzero_si256();
-
-        for (; k + 32 <= K_words; k += 32) {
-            auto load_xor = [&](int64_t offset) -> __m256i {
-                return _mm256_xor_si256(
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + offset)),
-                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + offset)));
-            };
-            __m256i twosA, twosB, foursA, foursB;
-            csa256(twosA, ones, ones, load_xor(k + 0),  load_xor(k + 4));
-            csa256(twosB, ones, ones, load_xor(k + 8),  load_xor(k + 12));
-            csa256(foursA, twos, twos, twosA, twosB);
-            csa256(twosA, ones, ones, load_xor(k + 16), load_xor(k + 20));
-            csa256(twosB, ones, ones, load_xor(k + 24), load_xor(k + 28));
-            csa256(foursB, twos, twos, twosA, twosB);
-            csa256(eights, fours, fours, foursA, foursB);
-            total = _mm256_add_epi64(total, popcnt256_lookup(eights, lookup, low_mask));
+/// entries[x][i] = popcount(lo(x) ^ i) | popcount(hi(x) ^ i) << 4: the Hamming distances of
+/// two activation nibbles (from two rows of A) to weight nibble i, in one byte.
+struct PairDistanceTable {
+    alignas(64) uint8_t entries[256][16];
+    constexpr PairDistanceTable() : entries{} {
+        const auto count = [](int d) { return (d & 1) + ((d >> 1) & 1) + ((d >> 2) & 1) + ((d >> 3) & 1); };
+        for (int x = 0; x < 256; ++x) {
+            for (int i = 0; i < 16; ++i) {
+                entries[x][i] = static_cast<uint8_t>(count((x & 15) ^ i) | (count((x >> 4) ^ i) << 4));
+            }
         }
-
-        total = _mm256_slli_epi64(total, 3);
-        total = _mm256_add_epi64(total, _mm256_slli_epi64(popcnt256_lookup(fours, lookup, low_mask), 2));
-        total = _mm256_add_epi64(total, _mm256_slli_epi64(popcnt256_lookup(twos, lookup, low_mask), 1));
-        total = _mm256_add_epi64(total, popcnt256_lookup(ones, lookup, low_mask));
     }
+};
+constexpr PairDistanceTable kPairDistance{};
 
-    // 4-word (256-bit) AVX2 vpshufb tail
-    for (; k + 4 <= K_words; k += 4) {
-        __m256i x = _mm256_xor_si256(
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + k)),
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + k)));
-        total = _mm256_add_epi64(total, popcnt256_lookup(x, lookup, low_mask));
-    }
+/// acc[r][0..31] += Hamming distance of activation row r to a 32-row weight panel, for the
+/// 2 * P rows whose nibbles are zipped in off[0..P-1] (see zip_rows).
+template <int P>
+void lut_kernel(const uint8_t* panel, const uint16_t* const* off, int64_t cols, int32_t* acc) {
+    const uint8_t* table = &kPairDistance.entries[0][0];
+    const __m256i low = _mm256_set1_epi8(0x0F);
+    const __m256i low16 = _mm256_set1_epi16(0x00FF);
+    const auto lookup = [table](uint16_t o, __m256i index) {
+        const __m128i entry = _mm_load_si128(reinterpret_cast<const __m128i*>(table + o));
+        return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(entry), index);
+    };
+    __m256i even[2 * P], odd[2 * P];
+    for (int r = 0; r < 2 * P; ++r) even[r] = odd[r] = _mm256_setzero_si256();
 
-    int32_t acc = hsum_epi64(total);
-    for (; k < K_words; ++k) {
-        acc += popcnt64(a[k] ^ b[k]);
+    for (int64_t c = 0; c < cols;) {
+        const int64_t end = std::min<int64_t>(c + 30, cols);  // 30 * 8 = 240 fits in a byte
+        __m256i sum[2 * P];
+        for (int r = 0; r < 2 * P; ++r) sum[r] = _mm256_setzero_si256();
+        const auto spill = [&](int p, __m256i pair) {
+            sum[2 * p] = _mm256_add_epi8(sum[2 * p], _mm256_and_si256(pair, low));
+            sum[2 * p + 1] = _mm256_add_epi8(
+                sum[2 * p + 1], _mm256_and_si256(_mm256_srli_epi16(pair, 4), low));
+        };
+        // A 4-bit count holds three lookups (3 * 4 = 12), so split pairs every 1.5 columns.
+        for (; c + 3 <= end; c += 3) {
+            __m256i lo[3], hi[3];
+#pragma GCC unroll 3
+            for (int i = 0; i < 3; ++i) {
+                const __m256i w = _mm256_load_si256(
+                    reinterpret_cast<const __m256i*>(panel + (c + i) * panel::kRows));
+                lo[i] = _mm256_and_si256(w, low);
+                hi[i] = _mm256_and_si256(_mm256_srli_epi16(w, 4), low);
+            }
+#pragma GCC unroll 4
+            for (int p = 0; p < P; ++p) {
+                const uint16_t* o = off[p] + 2 * c;
+                spill(p, _mm256_add_epi8(_mm256_add_epi8(lookup(o[0], lo[0]), lookup(o[1], hi[0])), lookup(o[2], lo[1])));
+                spill(p, _mm256_add_epi8(_mm256_add_epi8(lookup(o[3], hi[1]), lookup(o[4], lo[2])), lookup(o[5], hi[2])));
+            }
+        }
+        for (; c < end; ++c) {
+            const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(panel + c * panel::kRows));
+            const __m256i lo = _mm256_and_si256(w, low);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), low);
+            for (int p = 0; p < P; ++p) {
+                spill(p, _mm256_add_epi8(lookup(off[p][2 * c], lo), lookup(off[p][2 * c + 1], hi)));
+            }
+        }
+        for (int r = 0; r < 2 * P; ++r) {
+            even[r] = _mm256_add_epi16(even[r], _mm256_and_si256(sum[r], low16));
+            odd[r] = _mm256_add_epi16(odd[r], _mm256_srli_epi16(sum[r], 8));
+        }
     }
+    for (int r = 0; r < 2 * P; ++r) panel::add_even_odd(even[r], odd[r], acc + r * panel::kRows);
+}
+
+/// Table offsets for a pair of activation rows: out[2c + {0,1}] covers the {low, high} nibbles
+/// of byte c, with row `a` in the low half of the table index and row `b` in the high half.
+void zip_rows(const uint8_t* a, const uint8_t* b, int64_t bytes, uint16_t* out) {
+    for (int64_t c = 0; c < bytes; ++c) {
+        out[2 * c] = static_cast<uint16_t>(((a[c] & 0x0F) | ((b[c] & 0x0F) << 4)) << 4);
+        out[2 * c + 1] = static_cast<uint16_t>(((a[c] >> 4) | (b[c] & 0xF0)) << 4);
+    }
+}
+
+constexpr int64_t kChunkCols = 256;  // an 8 KB weight panel stays in L1 next to the table
+
+/// One panel of 32 weight rows against activation row pairs [p0, p1).
+void lut_task(
+    const uint16_t* offsets, const uint8_t* B, float* C, const float* alpha, const float* bias,
+    int64_t p0, int64_t p1, int64_t n0, int64_t M, int64_t N, int64_t K, int64_t row_bytes) {
+    alignas(32) uint8_t weights[(kChunkCols) * panel::kRows];
+    const int64_t acc_size = (p1 - p0) * 2 * panel::kRows;
+    int32_t* acc = scratch<int32_t, struct BgemmAcc>(acc_size);
+    std::fill_n(acc, acc_size, 0);
+    const int64_t rows = std::min(panel::kRows, N - n0);
+
+    for (int64_t c0 = 0; c0 < row_bytes; c0 += kChunkCols) {
+        const int64_t cols = std::min(kChunkCols, row_bytes - c0);
+        panel::interleave_bytes(B + n0 * row_bytes, row_bytes, rows, c0, cols, weights);
+        const auto run = [&]<int P>(std::integral_constant<int, P>, int64_t pair) {
+            const uint16_t* off[P];
+            for (int i = 0; i < P; ++i) off[i] = offsets + ((pair + i) * row_bytes + c0) * 2;
+            lut_kernel<P>(weights, off, cols, acc + (pair - p0) * 2 * panel::kRows);
+        };
+        int64_t pair = p0;
+        for (; pair + 4 <= p1; pair += 4) run(std::integral_constant<int, 4>{}, pair);
+        for (; pair < p1; ++pair) run(std::integral_constant<int, 1>{}, pair);
+    }
+    for (int64_t m = 2 * p0; m < std::min(2 * p1, M); ++m) {
+        panel::store_scaled(
+            acc + (m - 2 * p0) * panel::kRows, static_cast<float>(K), -2.0f, 1.0f,
+            alpha ? alpha + n0 : nullptr, bias ? bias + n0 : nullptr, C + m * N + n0, rows);
+    }
+}
+
+void bgemm_lut(
+    const uint64_t* A, const uint64_t* B, float* C, const float* alpha, const float* bias,
+    int64_t M, int64_t N, int64_t K) {
+    const int64_t row_bytes = num_words_u64(K) * 8;
+    const uint8_t* A_bytes = reinterpret_cast<const uint8_t*>(A);
+    const uint8_t* B_bytes = reinterpret_cast<const uint8_t*>(B);
+
+    const int64_t pairs = (M + 1) / 2;
+    uint16_t* offsets = scratch<uint16_t, struct BgemmOffsets>(pairs * row_bytes * 2);
+
+    // Tasks are (block of row pairs) x (weight panel); blocks bound the activation working set.
+    constexpr int64_t kBlockPairs = 64;
+    const int64_t blocks = (pairs + kBlockPairs - 1) / kBlockPairs;
+    const int64_t panels = (N + panel::kRows - 1) / panel::kRows;
+
+    #pragma omp parallel if(M * N * row_bytes >= 65536)
+    {
+        #pragma omp for schedule(static)
+        for (int64_t p = 0; p < pairs; ++p) {
+            const uint8_t* a = A_bytes + 2 * p * row_bytes;
+            zip_rows(a, 2 * p + 1 < M ? a + row_bytes : a, row_bytes, offsets + p * row_bytes * 2);
+        }
+        #pragma omp for collapse(2) schedule(dynamic)
+        for (int64_t blk = 0; blk < blocks; ++blk) {
+            for (int64_t pan = 0; pan < panels; ++pan) {
+                lut_task(offsets, B_bytes, C, alpha, bias,
+                         blk * kBlockPairs, std::min(pairs, (blk + 1) * kBlockPairs),
+                         pan * panel::kRows, M, N, K, row_bytes);
+            }
+        }
+    }
+}
+
+#else
+
+inline int32_t xor_popcount(const uint64_t* a, const uint64_t* b, int64_t words) {
+    int32_t acc = 0;
+    for (int64_t k = 0; k < words; ++k) acc += __builtin_popcountll(a[k] ^ b[k]);
     return acc;
 }
 
-// 4x4 register-blocked AVX2 vpshufb microkernel!
-// Computes 16 output elements C[m..m+3, n..n+3] simultaneously, reusing every
-// loaded A and B vector 4x in registers (4x reduction in memory traffic!).
-static inline void microkernel_4x4_avx2(
-    const uint64_t* __restrict__ A,
-    const uint64_t* __restrict__ B,
-    float* __restrict__ C,
-    const float* __restrict__ alpha,
-    const float* __restrict__ bias,
-    int64_t m, int64_t n, int64_t N, int64_t K, int64_t K_words) {
-
-    const uint64_t* a0 = A + (m + 0) * K_words;
-    const uint64_t* a1 = A + (m + 1) * K_words;
-    const uint64_t* a2 = A + (m + 2) * K_words;
-    const uint64_t* a3 = A + (m + 3) * K_words;
-
-    const uint64_t* b0 = B + (n + 0) * K_words;
-    const uint64_t* b1 = B + (n + 1) * K_words;
-    const uint64_t* b2 = B + (n + 2) * K_words;
-    const uint64_t* b3 = B + (n + 3) * K_words;
-
-    int32_t acc[4][4] = {{0}};
-
-    if (K_words >= 4) {
-        const __m256i lookup = _mm256_setr_epi8(
-            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-        const __m256i low_mask = _mm256_set1_epi8(0x0F);
-        const __m256i zero = _mm256_setzero_si256();
-
-        // Accumulate 8-bit popcounts up to 30 iterations (max 30*8=240 < 255) before psadbw!
-        // That cuts psadbw instructions by 30x!
-        __m256i vtot[4][4];
-        for (int i = 0; i < 4; ++i)
-            for (int j = 0; j < 4; ++j)
-                vtot[i][j] = zero;
-
-        int64_t k = 0;
-        while (k + 4 <= K_words) {
-            int64_t chunk_end = std::min(k + 120, K_words & ~int64_t(3)); // up to 30 iters * 4 words
-            __m256i vacc8[4][4];
-            for (int i = 0; i < 4; ++i)
-                for (int j = 0; j < 4; ++j)
-                    vacc8[i][j] = zero;
-
-            for (; k < chunk_end; k += 4) {
-                __m256i va0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + k));
-                __m256i va1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + k));
-                __m256i va2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a2 + k));
-                __m256i va3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a3 + k));
-
-                const uint64_t* bs[4] = {b0 + k, b1 + k, b2 + k, b3 + k};
-                for (int j = 0; j < 4; ++j) {
-                    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bs[j]));
-                    auto accum = [&](__m256i va, __m256i& dst) {
-                        __m256i x = _mm256_xor_si256(va, vb);
-                        __m256i lo = _mm256_and_si256(x, low_mask);
-                        __m256i hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), low_mask);
-                        __m256i p = _mm256_add_epi8(
-                            _mm256_shuffle_epi8(lookup, lo),
-                            _mm256_shuffle_epi8(lookup, hi));
-                        dst = _mm256_add_epi8(dst, p);
-                    };
-                    accum(va0, vacc8[0][j]);
-                    accum(va1, vacc8[1][j]);
-                    accum(va2, vacc8[2][j]);
-                    accum(va3, vacc8[3][j]);
-                }
-            }
-            for (int i = 0; i < 4; ++i)
-                for (int j = 0; j < 4; ++j)
-                    vtot[i][j] = _mm256_add_epi64(vtot[i][j], _mm256_sad_epu8(vacc8[i][j], zero));
-        }
-
-        for (int i = 0; i < 4; ++i)
-            for (int j = 0; j < 4; ++j)
-                acc[i][j] = hsum_epi64(vtot[i][j]);
-
-        // Scalar tail for remaining < 4 words
-        for (; k < K_words; ++k) {
-            uint64_t wa0 = a0[k], wa1 = a1[k], wa2 = a2[k], wa3 = a3[k];
-            uint64_t wb0 = b0[k], wb1 = b1[k], wb2 = b2[k], wb3 = b3[k];
-            acc[0][0] += popcnt64(wa0 ^ wb0); acc[0][1] += popcnt64(wa0 ^ wb1);
-            acc[0][2] += popcnt64(wa0 ^ wb2); acc[0][3] += popcnt64(wa0 ^ wb3);
-            acc[1][0] += popcnt64(wa1 ^ wb0); acc[1][1] += popcnt64(wa1 ^ wb1);
-            acc[1][2] += popcnt64(wa1 ^ wb2); acc[1][3] += popcnt64(wa1 ^ wb3);
-            acc[2][0] += popcnt64(wa2 ^ wb0); acc[2][1] += popcnt64(wa2 ^ wb1);
-            acc[2][2] += popcnt64(wa2 ^ wb2); acc[2][3] += popcnt64(wa2 ^ wb3);
-            acc[3][0] += popcnt64(wa3 ^ wb0); acc[3][1] += popcnt64(wa3 ^ wb1);
-            acc[3][2] += popcnt64(wa3 ^ wb2); acc[3][3] += popcnt64(wa3 ^ wb3);
-        }
-    } else {
-        // Small K (< 256): hardware 64-bit POPCNT 4x4 unrolled
-        for (int64_t k = 0; k < K_words; ++k) {
-            uint64_t wa0 = a0[k], wa1 = a1[k], wa2 = a2[k], wa3 = a3[k];
-            uint64_t wb0 = b0[k], wb1 = b1[k], wb2 = b2[k], wb3 = b3[k];
-            acc[0][0] += popcnt64(wa0 ^ wb0); acc[0][1] += popcnt64(wa0 ^ wb1);
-            acc[0][2] += popcnt64(wa0 ^ wb2); acc[0][3] += popcnt64(wa0 ^ wb3);
-            acc[1][0] += popcnt64(wa1 ^ wb0); acc[1][1] += popcnt64(wa1 ^ wb1);
-            acc[1][2] += popcnt64(wa1 ^ wb2); acc[1][3] += popcnt64(wa1 ^ wb3);
-            acc[2][0] += popcnt64(wa2 ^ wb0); acc[2][1] += popcnt64(wa2 ^ wb1);
-            acc[2][2] += popcnt64(wa2 ^ wb2); acc[2][3] += popcnt64(wa2 ^ wb3);
-            acc[3][0] += popcnt64(wa3 ^ wb0); acc[3][1] += popcnt64(wa3 ^ wb1);
-            acc[3][2] += popcnt64(wa3 ^ wb2); acc[3][3] += popcnt64(wa3 ^ wb3);
-        }
-    }
-
-    const float Kf = static_cast<float>(K);
-    const float al0 = alpha ? alpha[n + 0] : 1.0f;
-    const float al1 = alpha ? alpha[n + 1] : 1.0f;
-    const float al2 = alpha ? alpha[n + 2] : 1.0f;
-    const float al3 = alpha ? alpha[n + 3] : 1.0f;
-    const float bi0 = bias ? bias[n + 0] : 0.0f;
-    const float bi1 = bias ? bias[n + 1] : 0.0f;
-    const float bi2 = bias ? bias[n + 2] : 0.0f;
-    const float bi3 = bias ? bias[n + 3] : 0.0f;
-
-    for (int i = 0; i < 4; ++i) {
-        float* c_row = C + (m + i) * N + n;
-        c_row[0] = (Kf - 2.0f * static_cast<float>(acc[i][0])) * al0 + bi0;
-        c_row[1] = (Kf - 2.0f * static_cast<float>(acc[i][1])) * al1 + bi1;
-        c_row[2] = (Kf - 2.0f * static_cast<float>(acc[i][2])) * al2 + bi2;
-        c_row[3] = (Kf - 2.0f * static_cast<float>(acc[i][3])) * al3 + bi3;
-    }
-}
 #endif
 
 } // anonymous namespace
@@ -251,125 +241,21 @@ void bgemm_cpu(
     int64_t M,
     int64_t N,
     int64_t K) {
-    const int64_t K_words = num_words_u64(K);
+    if (M == 0 || N == 0) return;
+#if defined(__AVX2__)
+    if (M >= 6 && N >= 8) {
+        bgemm_lut(A_packed, B_packed, C, alpha, bias, M, N, K);
+        return;
+    }
+#endif
+    // Few activation rows (e.g. single-sample inference): walk the weights once.
+    const int64_t words = num_words_u64(K);
     const float Kf = static_cast<float>(K);
-
-    // Tile sizes chosen to keep A_tile and B_tile hot in L1/L2 cache
-    constexpr int64_t BM = 64;
-    constexpr int64_t BN = 64;
-
-    const int64_t num_m_tiles = (M + BM - 1) / BM;
-    const int64_t num_n_tiles = (N + BN - 1) / BN;
-    const int64_t total_tiles = num_m_tiles * num_n_tiles;
-    const bool use_omp = (M * N * K_words >= 8192) && (total_tiles >= 2 || M >= 8);
-
-    if (total_tiles >= 4) {
-        #pragma omp parallel for schedule(static) if(use_omp)
-        for (int64_t tile = 0; tile < total_tiles; ++tile) {
-            const int64_t m0 = (tile / num_n_tiles) * BM;
-            const int64_t n0 = (tile % num_n_tiles) * BN;
-            const int64_t m_end = std::min(m0 + BM, M);
-            const int64_t n_end = std::min(n0 + BN, N);
-
-            int64_t m = m0;
-#if defined(__AVX2__)
-            for (; m + 4 <= m_end; m += 4) {
-                int64_t n = n0;
-                for (; n + 4 <= n_end; n += 4) {
-                    microkernel_4x4_avx2(A_packed, B_packed, C, alpha, bias, m, n, N, K, K_words);
-                }
-                for (; n < n_end; ++n) {
-                    const float al = alpha ? alpha[n] : 1.0f;
-                    const float bi = bias ? bias[n] : 0.0f;
-                    for (int64_t ii = 0; ii < 4; ++ii) {
-                        int32_t p = xnor_popcnt_vec_avx2(
-                            A_packed + (m + ii) * K_words, B_packed + n * K_words, K_words);
-                        C[(m + ii) * N + n] = (Kf - 2.0f * static_cast<float>(p)) * al + bi;
-                    }
-                }
-            }
-#endif
-            for (; m < m_end; ++m) {
-                const uint64_t* a_row = A_packed + m * K_words;
-                float* c_row = C + m * N;
-                for (int64_t n = n0; n < n_end; ++n) {
-#if defined(__AVX2__)
-                    int32_t p = xnor_popcnt_vec_avx2(a_row, B_packed + n * K_words, K_words);
-#else
-                    int32_t p = 0;
-                    const uint64_t* b_row = B_packed + n * K_words;
-                    for (int64_t k = 0; k < K_words; ++k) p += popcnt64(a_row[k] ^ b_row[k]);
-#endif
-                    const float al = alpha ? alpha[n] : 1.0f;
-                    const float bi = bias ? bias[n] : 0.0f;
-                    c_row[n] = (Kf - 2.0f * static_cast<float>(p)) * al + bi;
-                }
-            }
-        }
-    } else {
-        // Fine-grained parallelism over M (or N when M is small, e.g. batch size 1 inference!)
-        if (M >= 4) {
-            #pragma omp parallel for schedule(static) if(use_omp)
-            for (int64_t m_blk = 0; m_blk < M; m_blk += 4) {
-                if (m_blk + 4 <= M) {
-                    int64_t n = 0;
-#if defined(__AVX2__)
-                    for (; n + 4 <= N; n += 4) {
-                        microkernel_4x4_avx2(A_packed, B_packed, C, alpha, bias, m_blk, n, N, K, K_words);
-                    }
-#endif
-                    for (; n < N; ++n) {
-                        const float al = alpha ? alpha[n] : 1.0f;
-                        const float bi = bias ? bias[n] : 0.0f;
-                        for (int64_t ii = 0; ii < 4; ++ii) {
-#if defined(__AVX2__)
-                            int32_t p = xnor_popcnt_vec_avx2(
-                                A_packed + (m_blk + ii) * K_words, B_packed + n * K_words, K_words);
-#else
-                            int32_t p = 0;
-                            for (int64_t k = 0; k < K_words; ++k)
-                                p += popcnt64(A_packed[(m_blk + ii) * K_words + k] ^ B_packed[n * K_words + k]);
-#endif
-                            C[(m_blk + ii) * N + n] = (Kf - 2.0f * static_cast<float>(p)) * al + bi;
-                        }
-                    }
-                } else {
-                    for (int64_t m = m_blk; m < M; ++m) {
-                        const uint64_t* a_row = A_packed + m * K_words;
-                        float* c_row = C + m * N;
-                        for (int64_t n = 0; n < N; ++n) {
-#if defined(__AVX2__)
-                            int32_t p = xnor_popcnt_vec_avx2(a_row, B_packed + n * K_words, K_words);
-#else
-                            int32_t p = 0;
-                            for (int64_t k = 0; k < K_words; ++k) p += popcnt64(a_row[k] ^ B_packed[n * K_words + k]);
-#endif
-                            const float al = alpha ? alpha[n] : 1.0f;
-                            const float bi = bias ? bias[n] : 0.0f;
-                            c_row[n] = (Kf - 2.0f * static_cast<float>(p)) * al + bi;
-                        }
-                    }
-                }
-            }
-        } else {
-            // Small M (e.g., M=1 single-sample inference): parallelize across N!
-            const bool use_omp_n = (M * N * K_words >= 4096) && (N >= 16);
-            #pragma omp parallel for schedule(static) if(use_omp_n)
-            for (int64_t n = 0; n < N; ++n) {
-                const uint64_t* b_row = B_packed + n * K_words;
-                const float al = alpha ? alpha[n] : 1.0f;
-                const float bi = bias ? bias[n] : 0.0f;
-                for (int64_t m = 0; m < M; ++m) {
-#if defined(__AVX2__)
-                    int32_t p = xnor_popcnt_vec_avx2(A_packed + m * K_words, b_row, K_words);
-#else
-                    int32_t p = 0;
-                    const uint64_t* a_row = A_packed + m * K_words;
-                    for (int64_t k = 0; k < K_words; ++k) p += popcnt64(a_row[k] ^ b_row[k]);
-#endif
-                    C[m * N + n] = (Kf - 2.0f * static_cast<float>(p)) * al + bi;
-                }
-            }
+    #pragma omp parallel for schedule(static) if(M * N * words >= 4096 && N >= 16)
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t diff = xor_popcount(A_packed + m * words, B_packed + n * words, words);
+            C[m * N + n] = scaled(diff, Kf, alpha, bias, n);
         }
     }
 }

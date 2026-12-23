@@ -194,11 +194,12 @@ class BiLOZO:
 
                     # Accumulate averaged U_eff across num_samples
                     U_acc = None
+                    # Every sample was perturbed with the curvature as it was before this update.
+                    h_inv_sqrt = st["H"].rsqrt() if self.hizoo else None
                     for s_i, (seed_i, g_i) in enumerate(zip(sample_seeds, proj_grads)):
                         gen = self._get_generator(p.device, seed_i + idx * 1000003)
                         U = torch.randn(m, r, device=p.device, dtype=p.dtype, generator=gen)
                         if self.hizoo:
-                            h_inv_sqrt = st["H"].rsqrt()
                             if curvatures is not None:
                                 # Update row-wise HiZOO curvature estimate
                                 row_energy = U.pow(2).mean(dim=1, keepdim=True)
@@ -221,11 +222,11 @@ class BiLOZO:
                         p.addmm_(U_acc, V_t, alpha=-lr)
                 else:
                     g_acc = None
+                    h_inv_sqrt = st["H"].rsqrt() if self.hizoo else None
                     for s_i, (seed_i, g_i) in enumerate(zip(sample_seeds, proj_grads)):
                         gen = self._get_generator(p.device, seed_i + idx * 1000003)
                         z = torch.randn(p.shape, device=p.device, dtype=p.dtype, generator=gen)
                         if self.hizoo:
-                            h_inv_sqrt = st["H"].rsqrt()
                             if curvatures is not None:
                                 st["H"].mul_(1.0 - self.hizoo_alpha).add_(
                                     z.pow(2), alpha=self.hizoo_alpha * curvatures[s_i]

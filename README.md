@@ -31,9 +31,9 @@ Pick the right speed/accuracy tradeoff per layer — all three use the exact sam
 
 | Mode | Weights | Activations | CPU Kernel (AVX2) | CUDA Kernel | Best For |
 |---|---|---|---|---|---|
-| **`W1A1`** | 1-bit | 1-bit | 4×4 register-blocked `vpshufb` / Harley-Seal XNOR-POPCNT | 64×64 shared-mem tiled `__popc` | Maximum speed (CNNs, MLPs, edge) |
-| **`W1A8`** | 1-bit | INT8 (per-token) | `vpmaddwd` (`_mm256_madd_epi16`) | Shared-mem INT8 × 1-bit | LLMs / Transformers / RetNet (near-FP32 accuracy) |
-| **`W1A32`** | 1-bit | FP32 | 8 KB sign-mask LUT (`xor` + `add`) | Bit-unpacked FP32 add/sub | Single-token decode & BayesBiNN2 MAP inference |
+| **`W1A1`** | 1-bit | 1-bit | Two-rows-per-`vpshufb` Hamming tables / Harley-Seal for tiny batches | 64×64 shared-mem tiled `__popc` | Maximum speed (CNNs, MLPs, edge) |
+| **`W1A8`** | 1-bit | INT8 (per-token) | Exact `vpshufb` tables (128 MACs per lookup pair) | 8 bit planes × tiled `__popc` | LLMs / Transformers / RetNet (near-FP32 accuracy) |
+| **`W1A32`** | 1-bit | FP32 | `vpermps` signed-sum tables (24 MACs per lookup) | Bit-unpacked FP32 add/sub | Single-token decode & BayesBiNN2 MAP inference |
 
 ---
 
@@ -175,6 +175,24 @@ Hardware: **Intel Core i7-8550U** (4C/8T, AVX2 + POPCNT) and **NVIDIA GeForce 94
 | `1×4096 → 4096` | CUDA | 4.737 ms | 2.667 ms | **2.741 ms** | **0.433 ms** | **1.73×** | **10.94×** |
 | `32×2048 → 2048` | CUDA | 2.080 ms | 1.202 ms | **1.305 ms** | **0.152 ms** | **1.59×** | **13.68×** |
 
+### Table-Lookup Kernels vs. the Previous Kernels
+
+Best-of-N wall time of the same Python calls before and after the table-lookup CPU kernels and bit-plane CUDA `W1A8` kernel (4 threads, i7-8550U with other processes running; the tables above and the charts predate these kernels):
+
+| Workload | Device | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `W1A1` `128×4096 → 4096` | CPU | 5.43 ms | **2.68 ms** | **2.0×** |
+| `W1A8` `1×4096 → 4096` | CPU | 0.65 ms | **0.20 ms** | **3.3×** |
+| `W1A8` `32×2048 → 2048` | CPU | 5.45 ms | **0.68 ms** | **8.1×** |
+| `W1A32` `32×2048 → 2048` | CPU | 5.91 ms | **1.73 ms** | **3.4×** |
+| `Conv3×3 256→256 16×16`, B=4 | CPU | 2.32 ms | **1.15 ms** | **2.0×** |
+| `Conv3×3 96→96 32×32`, B=4 (channels not a multiple of 64) | CPU | 6.48 ms | **1.39 ms** | **4.7×** |
+| `Train(64×1024 → 1024)` (Fwd+Bwd) | CPU | 4.18 ms | **2.58 ms** | **1.6×** |
+| 135M-parameter Llama, 64-token prefill (`W1A8`) | CPU | 404 ms | **120 ms** | **3.4×** |
+| `W1A8` `1×4096 → 4096` | CUDA | 2.55 ms | **0.33 ms** | **7.8×** |
+| `W1A8` `32×2048 → 2048` | CUDA | 1.30 ms | **0.44 ms** | **2.9×** |
+| `W1A32` `1×4096 → 4096` | CUDA | 2.38 ms | **0.91 ms** | **2.6×** |
+
 ### RetNet 2.0 (`6L, d=512, H=8, Delta+Conv4`) & Memory Footprint
 
 | Workload | Baseline | BiTorch | Gain |
@@ -214,7 +232,7 @@ pip install --no-build-isolation --no-deps -e .
 > **Conda + CUDA note**: If `nvcc` is inside a conda env or your system GCC is newer than what `nvcc` supports, pass:
 > `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<gcc-14>`
 
-### Run Tests (94 C++ + 184 Python)
+### Run Tests (108 C++ + 384 Python)
 
 ```bash
 ./build/test_bitorch_cpp
@@ -239,7 +257,7 @@ python benchmarks/python/exp_novel_ff_algorithms.py
 
 ```text
 include/bitorch/   C++ public headers (BinaryTensor, kernels, functional, nn, optim)
-csrc/cpu/          AVX2/POPCNT kernels (pack, bgemm, w1a8, w1a32, bconv2d, ste)
+csrc/cpu/          AVX2 kernels (pack, bgemm, w1a8, w1a32, bconv2d, ste; shared panel layout in panel_avx2.h)
 csrc/cuda/         CUDA kernels (warp-ballot pack, tiled __popc bgemm, w1a8, w1a32, bconv2d, hebbian_ff)
 csrc/core/         LibTorch autograd functions, C++ nn modules, Bop & BayesBiNN2
 csrc/python/       Pybind11 extension (bitorch._C)

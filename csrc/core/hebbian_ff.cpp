@@ -67,6 +67,9 @@ int64_t bop_flip_packed(
 
     TORCH_CHECK(w_packed.is_contiguous(), "bop_flip_packed requires contiguous w_packed");
     TORCH_CHECK(w_packed.dim() == 2, "bop_flip_packed requires 2D w_packed [out_features, k_words]");
+    TORCH_CHECK(w_packed.size(1) ==
+                    (w_packed.is_cuda() ? num_words_u32(in_features) : num_words_u64(in_features)),
+                "bop_flip_packed: w_packed width does not match in_features");
     TORCH_CHECK(momentum.device() == w_packed.device() && delta_w.device() == w_packed.device(),
                 "bop_flip_packed: all tensors must be on the same device");
 
@@ -131,6 +134,9 @@ std::tuple<torch::Tensor, torch::Tensor, double, double, int64_t> hebbian_ff_bop
     TORCH_CHECK(x_pos.device() == w_packed.device() && x_neg.device() == w_packed.device() &&
                 momentum.device() == w_packed.device(),
                 "hebbian_ff_bop_step: all tensors must be on the same device");
+
+    TORCH_CHECK(momentum.dim() == 2 && momentum.size(0) == w_packed.size(0) && momentum.size(1) == in_features,
+                "hebbian_ff_bop_step: momentum must have shape [out_features, in_features]");
 
     auto xp = x_pos.contiguous().view({-1, in_features});
     auto xn = x_neg.contiguous().view({-1, in_features});

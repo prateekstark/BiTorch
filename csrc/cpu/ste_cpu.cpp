@@ -131,12 +131,35 @@ void scale_cols_cpu(
     }
 }
 
+namespace {
+
+/// Bit-transpose a packed [rows, words(cols)] int64 tensor into [cols, words(rows)].
+torch::Tensor transpose_packed(const torch::Tensor& packed, int64_t cols) {
+    const int64_t rows = packed.size(0);
+    auto out = torch::empty({cols, num_words_u64(rows)}, packed.options());
+    transpose_bits_cpu(
+        reinterpret_cast<const uint64_t*>(packed.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(out.data_ptr<int64_t>()), rows, cols);
+    return out;
+}
+
+/// a [M, K] @ sign(bits)  with bits stored transposed as [N, words(K)].
+torch::Tensor mm_bits(const torch::Tensor& a, const torch::Tensor& bits_t) {
+    auto out = torch::empty({a.size(0), bits_t.size(0)}, a.options());
+    w1a32_gemm_cpu(
+        a.data_ptr<float>(), reinterpret_cast<const uint64_t*>(bits_t.data_ptr<int64_t>()),
+        out.data_ptr<float>(), nullptr, nullptr, a.size(0), bits_t.size(0), a.size(1));
+    return out;
+}
+
+} // anonymous namespace
+
 void blinear_backward_cpu(
     const torch::Tensor& grad_output,
     const torch::Tensor& input,
-    const torch::Tensor& weight,
+    const torch::Tensor& input_packed,
+    const torch::Tensor& weight_packed,
     const torch::Tensor& alpha,
-    bool use_weight_scale,
     STEType ste_type,
     bool needs_input_grad,
     bool needs_weight_grad,
@@ -146,49 +169,32 @@ void blinear_backward_cpu(
     if (!needs_input_grad && !needs_weight_grad) {
         return;
     }
+    const int64_t N = weight_packed.size(0);
+    const int64_t K = input.size(-1);
 
-    auto go_2d = grad_output.contiguous().view({-1, weight.size(0)});
-    auto in_2d = input.contiguous().view({-1, weight.size(1)});
-    const int64_t M = go_2d.size(0);
-    const int64_t N = weight.size(0);
-    const int64_t K = weight.size(1);
-
-    // 1. Scale grad_output by alpha (fused AVX2)
-    torch::Tensor go_scaled;
-    if (use_weight_scale && alpha.defined()) {
-        go_scaled = torch::empty_like(go_2d);
+    auto go = grad_output.contiguous().view({-1, N});
+    if (alpha.defined()) {
+        auto scaled = torch::empty_like(go);
         scale_cols_cpu(
-            go_2d.data_ptr<float>(),
-            alpha.contiguous().data_ptr<float>(),
-            go_scaled.data_ptr<float>(),
-            M, N);
-    } else {
-        go_scaled = go_2d;
+            go.data_ptr<float>(), alpha.data_ptr<float>(), scaled.data_ptr<float>(), go.size(0), N);
+        go = scaled;
     }
 
-    // 2. Compute grad_input ONLY if needed
     if (needs_input_grad) {
-        auto w_c = weight.contiguous();
-        auto w_bin = torch::empty_like(w_c);
-        sign_forward_cpu(w_c.data_ptr<float>(), w_bin.data_ptr<float>(), N * K);
-
-        auto gi_raw = torch::mm(go_scaled, w_bin);
-        grad_input = torch::empty_like(gi_raw);
+        auto in_c = input.contiguous();
+        grad_input = mm_bits(go, transpose_packed(weight_packed, K)).view(input.sizes());
         ste_backward_cpu(
-            gi_raw.data_ptr<float>(),
-            in_2d.data_ptr<float>(),
-            grad_input.data_ptr<float>(),
-            M * K,
-            ste_type);
-        grad_input = grad_input.view(input.sizes());
+            grad_input.data_ptr<float>(), in_c.data_ptr<float>(), grad_input.data_ptr<float>(),
+            in_c.numel(), ste_type);
     }
-
-    // 3. Compute grad_weight ONLY if needed
     if (needs_weight_grad) {
-        auto x_bin = torch::empty_like(in_2d);
-        sign_forward_cpu(in_2d.data_ptr<float>(), x_bin.data_ptr<float>(), M * K);
-        grad_weight = torch::mm(go_scaled.t(), x_bin);
+        grad_weight = mm_bits(go.t().contiguous(), transpose_packed(input_packed, K));
     }
+}
+
+torch::Tensor packed_linear_vjp_cpu(
+    const torch::Tensor& go, const torch::Tensor& weight_packed, int64_t in_features) {
+    return mm_bits(go, transpose_packed(weight_packed, in_features));
 }
 
 } // namespace kernels

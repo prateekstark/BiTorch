@@ -52,7 +52,9 @@ __global__ void w1a32_gemm_kernel(
         uint32_t w3 = (gn_base + 3 < N) ? B_packed[(gn_base + 3) * K_words + kw] : 0u;
 
         const int valid_k = (k_base + 32 <= K) ? 32 : static_cast<int>(K - k_base);
-        if (valid_k == 32) {
+        if (gm >= M) {
+            // Row past the end of a small batch: nothing to accumulate.
+        } else if (valid_k == 32) {
             #pragma unroll
             for (int bit = 0; bit < 32; ++bit) {
                 float a = As[ty][bit];

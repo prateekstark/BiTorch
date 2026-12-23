@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 #define BITORCH_VERSION_MAJOR 1
@@ -32,7 +33,8 @@ inline STEType parse_ste_type(const std::string& name) {
     } else if (name == "tanh" || name == "tanh_ste") {
         return STEType::Tanh;
     }
-    return STEType::ApproxSign;
+    throw std::invalid_argument(
+        "Unknown STE '" + name + "' (expected 'clipped', 'approx_sign', 'identity' or 'tanh')");
 }
 
 inline std::string ste_type_name(STEType t) {

@@ -1,16 +1,86 @@
 #include "bitorch/binary_tensor.h"
 #include "bitorch/kernels.h"
 
+#include <c10/core/DeviceGuard.h>
+
 #include <numeric>
 #include <stdexcept>
 
 namespace bitorch {
 namespace kernels {
 
+namespace {
+
+/// Kernels launch on the *current* CUDA device, so make it the tensor's device.
+c10::OptionalDeviceGuard cuda_guard(const torch::Tensor& t) {
+    return c10::OptionalDeviceGuard(
+        t.is_cuda() ? c10::optional<c10::Device>(t.device()) : c10::nullopt);
+}
+
+torch::Tensor as_float32(const torch::Tensor& t, const char* op) {
+    TORCH_CHECK(t.is_floating_point(), op, ": expected a floating-point input, got ", t.dtype());
+    return t.to(torch::kFloat32).contiguous();
+}
+
+/// Validate a bit-packed [rows, words(cols)] matrix; kernels index it without bounds checks.
+torch::Tensor checked_packed(const torch::Tensor& t, int64_t cols, const char* op) {
+    const bool cuda = t.is_cuda();
+    TORCH_CHECK(t.dim() == 2, op, ": packed tensor must be 2D [rows, words]");
+    TORCH_CHECK(t.dtype() == (cuda ? torch::kInt32 : torch::kInt64),
+                op, ": packed tensor must be ", cuda ? "int32 on CUDA" : "int64 on CPU");
+    const int64_t words = cuda ? num_words_u32(cols) : num_words_u64(cols);
+    TORCH_CHECK(t.size(1) == words,
+                op, ": packed tensor has ", t.size(1), " words per row, expected ", words,
+                " for ", cols, " bits");
+    return t.contiguous();
+}
+
+/// Validate an optional per-output vector (alpha / bias). Returns an undefined tensor if absent.
+torch::Tensor checked_channel_vec(
+    const c10::optional<torch::Tensor>& v, int64_t n, const torch::Tensor& like, const char* name) {
+    if (!v.has_value() || !v->defined()) return {};
+    TORCH_CHECK(v->numel() == n, name, " has ", v->numel(), " elements, expected ", n);
+    TORCH_CHECK(v->device() == like.device(), name, " must be on ", like.device());
+    return as_float32(*v, name);
+}
+
+const float* data_or_null(const torch::Tensor& t) {
+    return t.defined() ? t.data_ptr<float>() : nullptr;
+}
+
+/// Shared shape/device/dtype handling for [..., K] x packed [N, K] -> [..., N] linear kernels.
+template <typename Kernel>
+torch::Tensor linear_packed(
+    const char* op,
+    const torch::Tensor& input,
+    const torch::Tensor& weight_packed,
+    int64_t in_features,
+    const c10::optional<torch::Tensor>& alpha,
+    const c10::optional<torch::Tensor>& bias,
+    Kernel&& kernel) {
+    TORCH_CHECK(input.device() == weight_packed.device(), op, ": input and weight device mismatch");
+    TORCH_CHECK(input.dim() >= 1 && input.size(-1) == in_features,
+                op, ": input last dim (", input.size(-1), ") != in_features (", in_features, ")");
+    auto w = checked_packed(weight_packed, in_features, op);
+    const int64_t N = w.size(0);
+    auto alpha_c = checked_channel_vec(alpha, N, w, "alpha");
+    auto bias_c = checked_channel_vec(bias, N, w, "bias");
+    auto guard = cuda_guard(w);
+
+    auto in_2d = as_float32(input, op).view({-1, in_features});
+    auto out = kernel(in_2d, w, alpha_c, bias_c);
+
+    std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end());
+    out_shape.back() = N;
+    return out.view(out_shape).to(input.dtype());
+}
+
+} // anonymous namespace
+
 torch::Tensor pack_tensor(const torch::Tensor& input) {
-    TORCH_CHECK(input.dtype() == torch::kFloat32, "BiTorch pack_tensor expects float32 tensor");
     TORCH_CHECK(input.dim() >= 1 && input.size(-1) > 0, "BiTorch pack_tensor expects non-empty last dimension");
-    auto contig = input.contiguous();
+    auto contig = as_float32(input, "pack_tensor");
+    auto guard = cuda_guard(contig);
     const int64_t cols = contig.size(-1);
     const int64_t rows = contig.numel() / cols;
 
@@ -42,8 +112,10 @@ torch::Tensor pack_tensor(const torch::Tensor& input) {
 }
 
 std::pair<torch::Tensor, torch::Tensor> pack_tensor_with_alpha(const torch::Tensor& input) {
-    TORCH_CHECK(input.dtype() == torch::kFloat32, "BiTorch pack_tensor_with_alpha expects float32 tensor");
-    auto contig = input.contiguous();
+    TORCH_CHECK(input.dim() >= 1 && input.size(-1) > 0,
+                "BiTorch pack_tensor_with_alpha expects non-empty last dimension");
+    auto contig = as_float32(input, "pack_tensor_with_alpha");
+    auto guard = cuda_guard(contig);
     const int64_t cols = contig.size(-1);
     const int64_t rows = contig.numel() / cols;
 
@@ -81,7 +153,8 @@ std::pair<torch::Tensor, torch::Tensor> pack_tensor_with_alpha(const torch::Tens
 }
 
 torch::Tensor unpack_tensor(const torch::Tensor& packed, int64_t orig_cols) {
-    auto contig = packed.contiguous();
+    auto contig = checked_packed(packed, orig_cols, "unpack_tensor");
+    auto guard = cuda_guard(contig);
     const int64_t rows = contig.size(0);
     auto out = torch::empty(
         {rows, orig_cols},
@@ -89,7 +162,6 @@ torch::Tensor unpack_tensor(const torch::Tensor& packed, int64_t orig_cols) {
 
     if (contig.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
-        TORCH_CHECK(contig.dtype() == torch::kInt32, "CUDA packed tensor must be int32");
         unpack_bits_cuda(
             reinterpret_cast<const uint32_t*>(contig.data_ptr<int32_t>()),
             out.data_ptr<float>(),
@@ -98,7 +170,6 @@ torch::Tensor unpack_tensor(const torch::Tensor& packed, int64_t orig_cols) {
         TORCH_CHECK(false, "BiTorch was compiled without CUDA support");
 #endif
     } else {
-        TORCH_CHECK(contig.dtype() == torch::kInt64, "CPU packed tensor must be int64");
         unpack_bits_cpu(
             reinterpret_cast<const uint64_t*>(contig.data_ptr<int64_t>()),
             out.data_ptr<float>(),
@@ -114,47 +185,34 @@ torch::Tensor bgemm(
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
     TORCH_CHECK(a_packed.device() == b_packed.device(), "bgemm: a_packed and b_packed must be on the same device");
-    auto a = a_packed.contiguous();
-    auto b = b_packed.contiguous();
+    auto a = checked_packed(a_packed, K, "bgemm");
+    auto b = checked_packed(b_packed, K, "bgemm");
     const int64_t M = a.size(0);
     const int64_t N = b.size(0);
+    auto alpha_c = checked_channel_vec(alpha, N, b, "alpha");
+    auto bias_c = checked_channel_vec(bias, N, b, "bias");
+    auto guard = cuda_guard(a);
 
     auto out = torch::empty(
         {M, N},
         torch::TensorOptions().dtype(torch::kFloat32).device(a.device()));
 
-    torch::Tensor alpha_c, bias_c;
-    const float* alpha_ptr = nullptr;
-    const float* bias_ptr = nullptr;
-    if (alpha.has_value() && alpha->defined()) {
-        alpha_c = alpha->contiguous();
-        alpha_ptr = alpha_c.data_ptr<float>();
-    }
-    if (bias.has_value() && bias->defined()) {
-        bias_c = bias->contiguous();
-        bias_ptr = bias_c.data_ptr<float>();
-    }
-
     if (a.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
-        TORCH_CHECK(a.dtype() == torch::kInt32 && b.dtype() == torch::kInt32,
-                    "CUDA bgemm expects int32 packed tensors");
         bgemm_cuda(
             reinterpret_cast<const uint32_t*>(a.data_ptr<int32_t>()),
             reinterpret_cast<const uint32_t*>(b.data_ptr<int32_t>()),
             out.data_ptr<float>(),
-            alpha_ptr, bias_ptr, M, N, K);
+            data_or_null(alpha_c), data_or_null(bias_c), M, N, K);
 #else
         TORCH_CHECK(false, "BiTorch was compiled without CUDA support");
 #endif
     } else {
-        TORCH_CHECK(a.dtype() == torch::kInt64 && b.dtype() == torch::kInt64,
-                    "CPU bgemm expects int64 packed tensors");
         bgemm_cpu(
             reinterpret_cast<const uint64_t*>(a.data_ptr<int64_t>()),
             reinterpret_cast<const uint64_t*>(b.data_ptr<int64_t>()),
             out.data_ptr<float>(),
-            alpha_ptr, bias_ptr, M, N, K);
+            data_or_null(alpha_c), data_or_null(bias_c), M, N, K);
     }
     return out;
 }
@@ -165,54 +223,31 @@ torch::Tensor w1a32_linear_packed(
     int64_t in_features,
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
-    TORCH_CHECK(input.dtype() == torch::kFloat32, "w1a32_linear_packed expects float32 input");
-    TORCH_CHECK(input.device() == weight_packed.device(), "w1a32_linear_packed: device mismatch");
-    TORCH_CHECK(input.size(-1) == in_features,
-                "Input last dim (", input.size(-1), ") != in_features (", in_features, ")");
-    auto in_2d = input.contiguous().view({-1, in_features});
-    auto w_c = weight_packed.contiguous();
-    const int64_t M = in_2d.size(0);
-    const int64_t N = w_c.size(0);
-
-    auto out_2d = torch::empty(
-        {M, N},
-        torch::TensorOptions().dtype(torch::kFloat32).device(in_2d.device()));
-
-    torch::Tensor alpha_c, bias_c;
-    const float* alpha_ptr = nullptr;
-    const float* bias_ptr = nullptr;
-    if (alpha.has_value() && alpha->defined()) {
-        alpha_c = alpha->contiguous();
-        alpha_ptr = alpha_c.data_ptr<float>();
-    }
-    if (bias.has_value() && bias->defined()) {
-        bias_c = bias->contiguous();
-        bias_ptr = bias_c.data_ptr<float>();
-    }
-
-    if (in_2d.is_cuda()) {
+    return linear_packed(
+        "w1a32_linear_packed", input, weight_packed, in_features, alpha, bias,
+        [&](const torch::Tensor& x, const torch::Tensor& w, const torch::Tensor& al, const torch::Tensor& bi) {
+            const int64_t M = x.size(0);
+            const int64_t N = w.size(0);
+            auto out = torch::empty({M, N}, x.options());
+            if (x.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
-        TORCH_CHECK(w_c.dtype() == torch::kInt32, "CUDA packed weight must be int32");
-        w1a32_gemm_cuda(
-            in_2d.data_ptr<float>(),
-            reinterpret_cast<const uint32_t*>(w_c.data_ptr<int32_t>()),
-            out_2d.data_ptr<float>(),
-            alpha_ptr, bias_ptr, M, N, in_features);
+                w1a32_gemm_cuda(
+                    x.data_ptr<float>(),
+                    reinterpret_cast<const uint32_t*>(w.data_ptr<int32_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al), data_or_null(bi), M, N, in_features);
 #else
-        TORCH_CHECK(false, "BiTorch compiled without CUDA");
+                TORCH_CHECK(false, "BiTorch compiled without CUDA");
 #endif
-    } else {
-        TORCH_CHECK(w_c.dtype() == torch::kInt64, "CPU packed weight must be int64");
-        w1a32_gemm_cpu(
-            in_2d.data_ptr<float>(),
-            reinterpret_cast<const uint64_t*>(w_c.data_ptr<int64_t>()),
-            out_2d.data_ptr<float>(),
-            alpha_ptr, bias_ptr, M, N, in_features);
-    }
-
-    std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end());
-    out_shape.back() = N;
-    return out_2d.view(out_shape);
+            } else {
+                w1a32_gemm_cpu(
+                    x.data_ptr<float>(),
+                    reinterpret_cast<const uint64_t*>(w.data_ptr<int64_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al), data_or_null(bi), M, N, in_features);
+            }
+            return out;
+        });
 }
 
 torch::Tensor w1a8_linear_packed(
@@ -221,58 +256,60 @@ torch::Tensor w1a8_linear_packed(
     int64_t in_features,
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
-    TORCH_CHECK(input.dtype() == torch::kFloat32, "w1a8_linear_packed expects float32 input");
-    TORCH_CHECK(input.device() == weight_packed.device(), "w1a8_linear_packed: device mismatch");
-    TORCH_CHECK(input.size(-1) == in_features,
-                "Input last dim (", input.size(-1), ") != in_features (", in_features, ")");
-    auto in_2d = input.contiguous().view({-1, in_features});
-    auto w_c = weight_packed.contiguous();
-    const int64_t M = in_2d.size(0);
-    const int64_t N = w_c.size(0);
-
-    auto out_2d = torch::empty(
-        {M, N},
-        torch::TensorOptions().dtype(torch::kFloat32).device(in_2d.device()));
-
-    torch::Tensor alpha_c, bias_c;
-    const float* alpha_ptr = nullptr;
-    const float* bias_ptr = nullptr;
-    if (alpha.has_value() && alpha->defined()) {
-        alpha_c = alpha->contiguous();
-        alpha_ptr = alpha_c.data_ptr<float>();
-    }
-    if (bias.has_value() && bias->defined()) {
-        bias_c = bias->contiguous();
-        bias_ptr = bias_c.data_ptr<float>();
-    }
-
-    if (in_2d.is_cuda()) {
+    return linear_packed(
+        "w1a8_linear_packed", input, weight_packed, in_features, alpha, bias,
+        [&](const torch::Tensor& x, const torch::Tensor& w, const torch::Tensor& al, const torch::Tensor& bi) {
+            const int64_t M = x.size(0);
+            const int64_t N = w.size(0);
+            auto out = torch::empty({M, N}, x.options());
+            if (x.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
-        TORCH_CHECK(w_c.dtype() == torch::kInt32, "CUDA packed weight must be int32");
-        auto q_scratch = torch::empty({M, in_features}, torch::TensorOptions().dtype(torch::kInt8).device(in_2d.device()));
-        auto s_scratch = torch::empty({M}, torch::TensorOptions().dtype(torch::kFloat32).device(in_2d.device()));
-        w1a8_gemm_cuda(
-            in_2d.data_ptr<float>(),
-            q_scratch.data_ptr<int8_t>(),
-            s_scratch.data_ptr<float>(),
-            reinterpret_cast<const uint32_t*>(w_c.data_ptr<int32_t>()),
-            out_2d.data_ptr<float>(),
-            alpha_ptr, bias_ptr, M, N, in_features);
+                auto planes = torch::empty({M, 8, w.size(1)}, w.options());
+                auto q_sums = torch::empty({M}, w.options());
+                auto s_scratch = torch::empty({M}, x.options());
+                w1a8_gemm_cuda(
+                    x.data_ptr<float>(),
+                    reinterpret_cast<uint32_t*>(planes.data_ptr<int32_t>()),
+                    q_sums.data_ptr<int32_t>(),
+                    s_scratch.data_ptr<float>(),
+                    reinterpret_cast<const uint32_t*>(w.data_ptr<int32_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al), data_or_null(bi), M, N, in_features);
 #else
-        TORCH_CHECK(false, "BiTorch compiled without CUDA");
+                TORCH_CHECK(false, "BiTorch compiled without CUDA");
 #endif
-    } else {
-        TORCH_CHECK(w_c.dtype() == torch::kInt64, "CPU packed weight must be int64");
-        w1a8_gemm_cpu(
-            in_2d.data_ptr<float>(),
-            reinterpret_cast<const uint64_t*>(w_c.data_ptr<int64_t>()),
-            out_2d.data_ptr<float>(),
-            alpha_ptr, bias_ptr, M, N, in_features);
-    }
+            } else {
+                w1a8_gemm_cpu(
+                    x.data_ptr<float>(),
+                    reinterpret_cast<const uint64_t*>(w.data_ptr<int64_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al), data_or_null(bi), M, N, in_features);
+            }
+            return out;
+        });
+}
 
-    std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end());
-    out_shape.back() = N;
-    return out_2d.view(out_shape);
+torch::Tensor packed_linear_vjp(
+    const torch::Tensor& grad_out,
+    const torch::Tensor& weight_packed,
+    int64_t in_features,
+    const c10::optional<torch::Tensor>& alpha) {
+    TORCH_CHECK(grad_out.device() == weight_packed.device(), "packed_linear_vjp: device mismatch");
+    auto w = checked_packed(weight_packed, in_features, "packed_linear_vjp");
+    const int64_t N = w.size(0);
+    TORCH_CHECK(grad_out.dim() >= 1 && grad_out.size(-1) == N,
+                "packed_linear_vjp: gradient last dim (", grad_out.size(-1), ") != out_features (", N, ")");
+    auto alpha_c = checked_channel_vec(alpha, N, w, "alpha");
+    auto guard = cuda_guard(w);
+
+    auto go = as_float32(grad_out, "packed_linear_vjp").view({-1, N});
+    if (alpha_c.defined()) go = go * alpha_c.view({1, N});
+    auto out = go.is_cuda() ? torch::mm(go, unpack_tensor(w, in_features))
+                            : packed_linear_vjp_cpu(go, w, in_features);
+
+    std::vector<int64_t> out_shape(grad_out.sizes().begin(), grad_out.sizes().end());
+    out_shape.back() = in_features;
+    return out.view(out_shape).to(grad_out.dtype());
 }
 
 torch::Tensor blinear_forward_packed(
@@ -281,15 +318,11 @@ torch::Tensor blinear_forward_packed(
     int64_t in_features,
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
-    TORCH_CHECK(input.size(-1) == in_features,
-                "Input last dim (", input.size(-1), ") != in_features (", in_features, ")");
-    auto in_2d = input.contiguous().view({-1, in_features});
-    auto a_packed = pack_tensor(in_2d);
-    auto out_2d = bgemm(a_packed, weight_packed, in_features, alpha, bias);
-
-    std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end());
-    out_shape.back() = weight_packed.size(0);
-    return out_2d.view(out_shape);
+    return linear_packed(
+        "binary_linear_packed", input, weight_packed, in_features, alpha, bias,
+        [&](const torch::Tensor& x, const torch::Tensor& w, const torch::Tensor& al, const torch::Tensor& bi) {
+            return bgemm(pack_tensor(x), w, in_features, al, bi);
+        });
 }
 
 torch::Tensor bconv2d_forward_packed(
@@ -302,34 +335,33 @@ torch::Tensor bconv2d_forward_packed(
     const c10::optional<torch::Tensor>& alpha,
     const c10::optional<torch::Tensor>& bias) {
     TORCH_CHECK(input.dim() == 4, "BinaryConv2d expects 4D NCHW input");
-    TORCH_CHECK(input.dtype() == torch::kFloat32, "BinaryConv2d expects float32 input");
     TORCH_CHECK(input.device() == weight_packed.device(), "BinaryConv2d input and weight_packed must be on the same device");
-    auto in_c = input.contiguous();
-    auto w_c = weight_packed.contiguous();
+    TORCH_CHECK(stride_h > 0 && stride_w > 0 && dil_h > 0 && dil_w > 0 && pad_h >= 0 && pad_w >= 0,
+                "BinaryConv2d requires positive stride/dilation and non-negative padding");
+    const int64_t B = input.size(0);
+    const int64_t C_in = input.size(1);
+    const int64_t H = input.size(2);
+    const int64_t W = input.size(3);
+    const int64_t span_h = H + 2 * pad_h - dil_h * (kH - 1) - 1;
+    const int64_t span_w = W + 2 * pad_w - dil_w * (kW - 1) - 1;
+    TORCH_CHECK(span_h >= 0 && span_w >= 0,
+                "BinaryConv2d kernel (", kH, "x", kW, ") is larger than the padded input (", H, "x", W, ")");
+    const int64_t H_out = span_h / stride_h + 1;
+    const int64_t W_out = span_w / stride_w + 1;
 
-    const int64_t B = in_c.size(0);
-    const int64_t C_in = in_c.size(1);
-    const int64_t H = in_c.size(2);
-    const int64_t W = in_c.size(3);
-    const int64_t H_out = (H + 2 * pad_h - dil_h * (kH - 1) - 1) / stride_h + 1;
-    const int64_t W_out = (W + 2 * pad_w - dil_w * (kW - 1) - 1) / stride_w + 1;
-    TORCH_CHECK(H_out > 0 && W_out > 0, "BinaryConv2d invalid output spatial dimensions");
+    auto w_c = checked_packed(weight_packed, C_in * kH * kW, "BinaryConv2d");
+    TORCH_CHECK(w_c.size(0) == C_out,
+                "BinaryConv2d weight_packed has ", w_c.size(0), " rows, expected out_channels=", C_out);
+    auto alpha_c = checked_channel_vec(alpha, C_out, w_c, "alpha");
+    auto bias_c = checked_channel_vec(bias, C_out, w_c, "bias");
+    const float* alpha_ptr = data_or_null(alpha_c);
+    const float* bias_ptr = data_or_null(bias_c);
+    auto guard = cuda_guard(w_c);
+    auto in_c = as_float32(input, "BinaryConv2d");
 
     auto out = torch::empty(
         {B, C_out, H_out, W_out},
         torch::TensorOptions().dtype(torch::kFloat32).device(in_c.device()));
-
-    torch::Tensor alpha_c, bias_c;
-    const float* alpha_ptr = nullptr;
-    const float* bias_ptr = nullptr;
-    if (alpha.has_value() && alpha->defined()) {
-        alpha_c = alpha->contiguous();
-        alpha_ptr = alpha_c.data_ptr<float>();
-    }
-    if (bias.has_value() && bias->defined()) {
-        bias_c = bias->contiguous();
-        bias_ptr = bias_c.data_ptr<float>();
-    }
 
     if (in_c.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
@@ -350,7 +382,7 @@ torch::Tensor bconv2d_forward_packed(
             B, C_in, H, W, C_out, kH, kW,
             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w);
     }
-    return out;
+    return out.to(input.dtype());
 }
 
 } // namespace kernels
@@ -392,7 +424,7 @@ BinaryTensor BinaryTensor::to(torch::Device device) const {
     if (!defined() || packed_.device() == device) {
         return *this;
     }
-    // Repack if crossing CPU (uint64) <-> CUDA (uint32) word boundary
+    // Unpack and repack: CPU (uint64) and CUDA (uint32) use different word widths
     auto unpacked = unpack(false).to(device);
     auto new_packed = kernels::pack_tensor(unpacked);
     c10::optional<torch::Tensor> new_alpha = c10::nullopt;

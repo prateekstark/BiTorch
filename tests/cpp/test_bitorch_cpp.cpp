@@ -181,6 +181,50 @@ void test_modules_and_autograd(torch::Device device) {
     }
 }
 
+template <typename Module>
+void check_cache_follows_weights(Module& m, torch::Tensor& latent, const torch::Tensor& x, const std::string& name) {
+    torch::NoGradGuard ng;
+    m->eval();
+    m->forward(x);  // fills the packed cache
+    latent.neg_();
+    auto cached = m->forward(x);
+    m->unfreeze();
+    check(torch::equal(cached, m->forward(x)), name + ": packed cache follows in-place weight updates");
+}
+
+void test_packed_cache(torch::Device device) {
+    std::cout << "[Test] packed cache invalidation, argument checks (" << device << ")\n";
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+
+    bitorch::nn::BinaryLinear lin(70, 24);
+    lin->to(device);
+    check_cache_follows_weights(lin, lin->weight, torch::randn({3, 70}, opts), "BinaryLinear");
+
+    bitorch::nn::BinaryConv2d conv(bitorch::nn::BinaryConv2dOptions(20, 24, 3).padding(1));
+    conv->to(device);
+    check_cache_follows_weights(conv, conv->weight, torch::randn({2, 20, 6, 6}, opts), "BinaryConv2d");
+
+    bitorch::nn::BayesBinaryLinear bayes(70, 24);
+    bayes->to(device);
+    bayes->mode = "map";
+    check_cache_follows_weights(bayes, bayes->lam, torch::randn({3, 70}, opts), "BayesBinaryLinear");
+
+    bitorch::nn::RPReLU act(24);
+    act->to(device);
+    check(act->forward(torch::randn({3, 24}, opts)).sizes() == torch::IntArrayRef({3, 24}), "RPReLU keeps 2D shape");
+
+    auto w = bitorch::kernels::pack_tensor(torch::randn({8, 64}, opts));
+    const auto throws = [](auto&& fn) {
+        try { fn(); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    check(throws([&] { bitorch::kernels::bgemm(w, w, 256); }), "bgemm rejects a K larger than the packed rows");
+    check(throws([&] {
+        bitorch::kernels::w1a8_linear_packed(torch::randn({2, 64}, opts), w, 64, torch::ones({2}, opts));
+    }), "w1a8 rejects a short alpha");
+    check(throws([] { bitorch::parse_ste_type("cliped"); }), "unknown STE names are rejected");
+}
+
 } // namespace
 
 int main() {
@@ -195,12 +239,14 @@ int main() {
     test_bgemm(torch::kCPU);
     test_bconv2d(torch::kCPU);
     test_modules_and_autograd(torch::kCPU);
+    test_packed_cache(torch::kCPU);
 
     if (info.has_cuda) {
         test_pack_unpack(torch::kCUDA);
         test_bgemm(torch::kCUDA);
         test_bconv2d(torch::kCUDA);
         test_modules_and_autograd(torch::kCUDA);
+        test_packed_cache(torch::kCUDA);
     }
 
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";

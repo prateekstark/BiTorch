@@ -38,6 +38,8 @@ __all__ = [
     "optim",
     "ff",
     "hf",
+    "save_packed",
+    "load_packed",
     "BinaryTensor",
     "backend_info",
     "convert_model",

@@ -4,8 +4,14 @@ import torch
 from torch.optim import Optimizer
 
 
-def _is_binary(p: torch.Tensor) -> bool:
-    return bool(getattr(p, "_bayesbinn", False))
+def _tagged_ids(model: torch.nn.Module, layer_types, name: str, tag: str) -> set:
+    """ids of `name` parameters of `layer_types`, plus any parameter tagged by hand.
+
+    Tags alone are not enough: `copy.deepcopy(model)` drops attributes set on Parameters.
+    """
+    ids = {id(p) for p in model.parameters() if getattr(p, tag, False)}
+    ids.update(id(getattr(m, name)) for m in model.modules() if isinstance(m, layer_types))
+    return ids
 
 
 class BayesBiNN2(Optimizer):
@@ -60,11 +66,14 @@ class BayesBiNN2(Optimizer):
         **binary_kwargs,
     ) -> "BayesBiNN2":
         """Automatically split model parameters into binary `lam` and real AdamW groups."""
+        from ..nn.bayes import BayesBinaryMixin
+
+        binary_ids = _tagged_ids(model, BayesBinaryMixin, "lam", "_bayesbinn")
         binary, decay, no_decay = [], [], []
         for p in model.parameters():
             if not p.requires_grad:
                 continue
-            if _is_binary(p):
+            if id(p) in binary_ids:
                 binary.append(p)
             elif no_decay_1d and p.dim() <= 1:
                 no_decay.append(p)
@@ -150,6 +159,9 @@ class BayesBiNN2(Optimizer):
 @torch.no_grad()
 def clip_ste_weights(model: torch.nn.Module, value: float = 1.0) -> None:
     """Clamp latent weights tagged with `_ste` to [-value, value] (BinaryConnect style)."""
+    from ..nn.ste_layers import STEBinaryConv2d, STEBinaryLinear
+
+    ste_ids = _tagged_ids(model, (STEBinaryLinear, STEBinaryConv2d), "weight", "_ste")
     for p in model.parameters():
-        if getattr(p, "_ste", False):
+        if id(p) in ste_ids:
             p.clamp_(-value, value)

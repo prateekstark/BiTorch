@@ -67,4 +67,6 @@ __all__ = [
     "BinaryRetNetFFN",
     "BinaryRetNetBlock",
     "BinaryRetNetLM",
+    "BinaryLoRALinear",
+    "apply_binary_lora",
 ]

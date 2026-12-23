@@ -434,10 +434,10 @@ class BinaryRetNetLM(nn.Module):
         pos = prompt.shape[1]
         out = [prompt]
         next_logits = logits[:, -1]
-        for _ in range(max_new_tokens):
+        for i in range(max_new_tokens):
             tok = _sample_token(next_logits, temperature, top_k)
             out.append(tok)
-            if eos_id is not None and bool((tok == eos_id).all()):
+            if i == max_new_tokens - 1 or (eos_id is not None and bool((tok == eos_id).all())):
                 break
             logits, _, state = self.forward(tok, state=state, offset=pos, mode="recurrent")
             pos += 1

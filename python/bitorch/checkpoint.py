@@ -1,8 +1,8 @@
 """1-bit packed `.bitorch` checkpoint serialization.
 
 Saves binary layers as bit-packed integer tensors plus per-channel alpha scales
-instead of FP32 latent weights, restoring directly into frozen inference buffers
-(or unpacking back to {-1, +1} when `unpack_weights=True`).
+instead of FP32 latent weights. Loading restores both the frozen packed buffers and
+latents that binarize (and scale) to exactly the saved weights.
 """
 
 import os
@@ -98,64 +98,70 @@ def load_packed(
     path: str,
     device: Optional[torch.device] = None,
     unpack_weights: bool = False,
+    strict: bool = True,
+    weights_only: bool = True,
 ) -> Dict[str, Any]:
     """
     Load a `.bitorch` 1-bit packed checkpoint into `model`.
-    By default (`unpack_weights=False`), populates each binary layer's frozen 1-bit
-    packed buffer directly for immediate fast inference.
-    If `unpack_weights=True`, also unpacks {-1, +1} into `weight`/`lam` for fine-tuning.
-    """
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    target_dev = device or next(model.parameters(), torch.tensor(0)).device
 
-    # Load non-binary state and move model to target device BEFORE populating packed buffers
-    # (so model.to() does not trigger _apply()->unfreeze() on the packed buffers).
-    model.load_state_dict(payload["fp32_state"], strict=False)
+    Each binary layer gets its packed bits directly (ready for fast inference) and a latent
+    `weight`/`lam` that reproduces them, so `.to()`, `.train()` and re-saving keep the weights.
+
+    Args:
+        unpack_weights: Keep the model in its current train/eval mode for fine-tuning
+            (default: switch to `eval()` for inference).
+        strict: Raise if the checkpoint and `model` do not match exactly.
+        weights_only: Refuse to unpickle arbitrary objects. Only disable this for trusted
+            files whose metadata holds custom Python objects.
+    """
+    payload = torch.load(path, map_location="cpu", weights_only=weights_only)
+    target_dev = device or next(model.parameters(), torch.tensor(0)).device
+    layers = payload["packed_layers"]
+
+    mod_map = {n: m for n, m in model.named_modules() if isinstance(m, _PACKABLE)}
+    result = model.load_state_dict(payload["fp32_state"], strict=False)
+    covered = {
+        (f"{name}." if name else "") + leaf for name in layers for leaf in ("weight", "lam", "alpha")
+    }
+    missing = [k for k in result.missing_keys if k not in covered]
+    unexpected = result.unexpected_keys + [n for n in layers if n not in mod_map]
+    if strict and (missing or unexpected):
+        raise RuntimeError(
+            f"{path} does not match the model: missing keys {missing}, unexpected keys {unexpected}"
+        )
     model.to(target_dev)
 
-    mod_map = dict(model.named_modules())
-    for name, info in payload["packed_layers"].items():
+    for name, info in layers.items():
         if name not in mod_map:
             continue
         mod = mod_map[name]
-        w_packed_cpu = info["w_packed"]
-        alpha = info["alpha"]
-        orig_shape = info["orig_shape"]
-        is_conv = info["is_conv"]
-        cols = 1
-        for s in orig_shape[1:]:
-            cols *= s
+        latent = getattr(mod, mod._latent_name)
+        if list(latent.shape) != list(info["orig_shape"]):
+            raise RuntimeError(
+                f"{path}: layer '{name}' has shape {info['orig_shape']}, model expects {list(latent.shape)}"
+            )
+        cols = latent[0].numel()
+        alpha = info["alpha"].to(target_dev) if info["alpha"] is not None else None
 
-        # Repack to target device word width (int64 CPU / int32 CUDA)
-        w_unpacked = BF.unpack_bits(w_packed_cpu, cols).to(target_dev)
-        w_packed_dev = BF.pack_bits(w_unpacked)
+        signs = BF.unpack_bits(info["w_packed"], cols).to(target_dev)
+        if isinstance(mod, BayesBinaryMixin):
+            signs = signs * 2.0
+        if isinstance(getattr(mod, "alpha", None), nn.Parameter):
+            mod.alpha.copy_(alpha)
+        elif alpha is not None:
+            # alpha is mean |W| here, so the latent has to carry it.
+            signs = signs * alpha.view(-1, 1)
+        if info["is_conv"]:
+            c_out, c_in, kh, kw = latent.shape
+            signs = signs.view(c_out, kh, kw, c_in).permute(0, 3, 1, 2)
+        latent.copy_(signs.reshape(latent.shape))
 
-        if alpha is not None:
-            alpha_dev = alpha.to(target_dev)
-            if hasattr(mod, "alpha") and isinstance(mod.alpha, nn.Parameter):
-                mod.alpha.copy_(alpha_dev)
-            else:
-                mod._cached_alpha = alpha_dev
-        else:
-            if hasattr(mod, "_cached_alpha"):
-                mod._cached_alpha = None
-
-        mod._weight_packed = w_packed_dev
+        mod._weight_packed = BF.repack_bits(info["w_packed"], cols, target_dev)
+        mod._cached_alpha = alpha if getattr(mod, "weight_scale", False) else None
+        mod._packed_from = mod._latent_version()
         mod._frozen = True
         if isinstance(mod, BayesBinaryMixin):
             mod.mode = "map"
-
-        if unpack_weights:
-            if is_conv:
-                # w_unpacked is [Cout, kH*kW*Cin] -> [Cout, kH, kW, Cin] -> [Cout, Cin, kH, kW]
-                c_out, c_in, kh, kw = orig_shape
-                w_restored = w_unpacked.view(c_out, kh, kw, c_in).permute(0, 3, 1, 2).contiguous()
-            else:
-                w_restored = w_unpacked.view(orig_shape)
-            if isinstance(mod, BayesBinaryMixin):
-                mod.lam.copy_(w_restored * 2.0)
-            else:
-                mod.weight.copy_(w_restored)
 
     if not unpack_weights:
         model.eval()

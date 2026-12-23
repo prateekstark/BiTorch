@@ -10,10 +10,12 @@ import torch
 import torch.nn as nn
 
 from .. import functional as BF
+from ..nn._packed import PackedBufferMixin, binary_source
+from ..nn.bayes import BayesBinaryLinear
 from ..nn.lora import BinaryLoRALinear
 
 
-class PackedBitLinear(nn.Module):
+class PackedBitLinear(PackedBufferMixin, nn.Module):
     """1-bit packed linear projection backed by BiTorch's C++/CUDA kernels.
 
     Supports three compute modes:
@@ -60,19 +62,6 @@ class PackedBitLinear(nn.Module):
         else:
             self.register_buffer("bias", None)
 
-    def _apply(self, fn):
-        old_packed = self.w_packed
-        self._buffers["w_packed"] = None
-        super()._apply(fn)
-        new_dev = self.alpha.device
-        if old_packed is not None:
-            if new_dev != old_packed.device:
-                old_w = BF.unpack_bits(old_packed, self.in_features)
-                self._buffers["w_packed"] = BF.pack_bits(old_w.to(new_dev))
-            else:
-                self._buffers["w_packed"] = old_packed
-        return self
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_f = x if x.dtype == torch.float32 else x.float()
         if self.mode == "w1a8":
@@ -91,14 +80,35 @@ class PackedBitLinear(nn.Module):
 
     @classmethod
     def from_linear(cls, linear: nn.Linear, mode: str = "w1a8") -> "PackedBitLinear":
-        return cls(
+        weight, alpha = binary_source(linear)
+        layer = cls(
             linear.in_features,
             linear.out_features,
             bias=(linear.bias is not None),
             mode=mode,
-            weight=linear.weight,
+            weight=weight,
             bias_tensor=linear.bias,
         )
+        if alpha is not None:
+            layer.alpha.copy_(alpha)
+        return layer
+
+    def to_bayes(self, lam_init: float = 3.0) -> BayesBinaryLinear:
+        """Trainable BayesBinaryLinear whose MAP weights equal this layer's bits."""
+        layer = BayesBinaryLinear(
+            self.in_features,
+            self.out_features,
+            bias=(self.bias is not None),
+            lam_init=lam_init,
+            tau=1.0,
+            binary_activations=(self.mode == "w1a1"),
+        ).to(self.alpha.device)
+        with torch.no_grad():
+            layer.lam.copy_(BF.unpack_bits(self.w_packed, self.in_features) * lam_init)
+            layer.alpha.copy_(self.alpha)
+            if self.bias is not None:
+                layer.bias.copy_(self.bias)
+        return layer
 
     def to_binary_lora(self, rank: int = 8, lora_alpha: float = 16.0) -> BinaryLoRALinear:
         """Attach trainable FP32 LoRA adapters directly onto this 1-bit packed base."""

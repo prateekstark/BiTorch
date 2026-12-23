@@ -22,9 +22,10 @@ import torch.nn.functional as F
 
 from .. import _C
 from .. import functional as BF
+from ..nn._packed import PackedBufferMixin
 
 
-class BiPEPITALinear(nn.Module):
+class BiPEPITALinear(PackedBufferMixin, nn.Module):
     """Pure 1-bit packed linear layer updated in-place by Bop XOR bit-flipping.
 
     Stores no nn.Parameters and builds no autograd graph. Forward execution uses
@@ -70,19 +71,6 @@ class BiPEPITALinear(nn.Module):
             self.register_buffer("bias", torch.zeros(out_features, device=device))
         else:
             self.register_buffer("bias", None)
-
-    def _apply(self, fn):
-        old_packed = self.w_packed
-        self._buffers["w_packed"] = None
-        super()._apply(fn)
-        new_dev = self.momentum.device
-        if old_packed is not None:
-            if new_dev != old_packed.device:
-                old_w = BF.unpack_bits(old_packed, self.in_features)
-                self._buffers["w_packed"] = BF.pack_bits(old_w.to(new_dev))
-            else:
-                self._buffers["w_packed"] = old_packed
-        return self
 
     def packed_weight_bytes(self) -> int:
         total = self.w_packed.numel() * self.w_packed.element_size() + self.alpha.numel() * 4

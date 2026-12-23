@@ -14,11 +14,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .. import functional as BF
+from ._packed import PackedBufferMixin, binary_source, reads_child_weights_directly, replace_child
 
 
 class _FrozenPackedBaseFn(torch.autograd.Function):
     """Forward uses packed 1-bit C++/CUDA kernel; backward propagates grad_x through
-    the frozen 1-bit base weight (unpacking transiently) without storing FP32 weights."""
+    the frozen 1-bit base weight without storing FP32 weights."""
 
     @staticmethod
     def forward(ctx, x, w_packed, alpha, bias, in_features: int, mode: str):
@@ -35,15 +36,11 @@ class _FrozenPackedBaseFn(torch.autograd.Function):
         grad_x = None
         if ctx.needs_input_grad[0]:
             w_packed, alpha = ctx.saved_tensors
-            w_bin = BF.unpack_bits(w_packed, ctx.in_features)
-            go = grad_output.contiguous().view(-1, w_bin.size(0))
-            if alpha is not None:
-                go = go * alpha.unsqueeze(0)
-            grad_x = torch.mm(go, w_bin).view(grad_output.shape[:-1] + (ctx.in_features,))
+            grad_x = BF.packed_linear_vjp(grad_output, w_packed, ctx.in_features, alpha)
         return grad_x, None, None, None, None, None
 
 
-class BinaryLoRALinear(nn.Module):
+class BinaryLoRALinear(PackedBufferMixin, nn.Module):
     """
     Frozen 1-bit packed base weight (NO FP32 weight stored!) + trainable LoRA adapters:
         y = base_1bit(x) + (lora_alpha / rank) * (x @ A^T @ B^T)
@@ -92,20 +89,6 @@ class BinaryLoRALinear(nn.Module):
         self.lora_B = nn.Parameter(torch.zeros(out_features, rank, device=device))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
-    def _apply(self, fn):
-        old_packed = self.w_packed
-        # Detach w_packed during super()._apply(fn) so dtype casts (.half/.float) never corrupt packed bits
-        self._buffers["w_packed"] = None
-        super()._apply(fn)
-        new_dev = self.lora_A.device
-        if old_packed is not None:
-            if new_dev != old_packed.device:
-                old_w = BF.unpack_bits(old_packed, self.in_features)
-                self._buffers["w_packed"] = BF.pack_bits(old_w.to(new_dev))
-            else:
-                self._buffers["w_packed"] = old_packed
-        return self
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = _FrozenPackedBaseFn.apply(
             x, self.w_packed, self.alpha, self.bias, self.in_features, self.mode
@@ -128,16 +111,20 @@ class BinaryLoRALinear(nn.Module):
         lora_alpha: float = 16.0,
         mode: str = "w1a8",
     ) -> "BinaryLoRALinear":
-        return cls(
+        weight, alpha = binary_source(linear)
+        layer = cls(
             linear.in_features,
             linear.out_features,
             rank=rank,
             lora_alpha=lora_alpha,
             bias=(linear.bias is not None),
             mode=mode,
-            base_weight=linear.weight,
+            base_weight=weight,
             base_bias=linear.bias,
         )
+        if alpha is not None:
+            layer.alpha.copy_(alpha)
+        return layer
 
 
 def apply_binary_lora(
@@ -163,9 +150,11 @@ def apply_binary_lora(
     for name, mod in list(model.named_modules()):
         for cname, child in list(mod.named_children()):
             full = f"{name}.{cname}" if name else cname
+            if reads_child_weights_directly(mod):
+                continue
             if isinstance(child, target_types) and not any(s in full for s in skip):
                 blora = BinaryLoRALinear.from_linear(
                     child, rank=rank, lora_alpha=lora_alpha, mode=mode
                 )
-                setattr(mod, cname, blora)
+                replace_child(mod, cname, blora)
     return model

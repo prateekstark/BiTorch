@@ -26,6 +26,20 @@ def unpack_bits(packed: torch.Tensor, orig_cols: int) -> torch.Tensor:
     return _C.unpack_bits(packed, orig_cols)
 
 
+def repack_bits(packed: torch.Tensor, cols: int, device) -> torch.Tensor:
+    """Move packed bits to `device`, converting between int64 (CPU) and int32 (CUDA) words."""
+    device = torch.device(device)
+    want = torch.int32 if device.type == "cuda" else torch.int64
+    if packed.dtype != want:
+        if want == torch.int32:
+            packed = packed.contiguous().view(torch.int32)[:, : (cols + 31) // 32]
+        else:
+            if packed.size(1) % 2:
+                packed = torch.nn.functional.pad(packed, (0, 1))
+            packed = packed.contiguous().view(torch.int64)
+    return packed.to(device).contiguous()
+
+
 def bgemm(
     a_packed: torch.Tensor,
     b_packed: torch.Tensor,
@@ -90,6 +104,16 @@ def w1a8_linear_packed(
 ) -> torch.Tensor:
     """W1A8 linear (1-bit packed weights x per-token INT8 activations)."""
     return _C.w1a8_linear_packed(input, weight_packed, in_features, alpha, bias)
+
+
+def packed_linear_vjp(
+    grad_out: torch.Tensor,
+    weight_packed: torch.Tensor,
+    in_features: int,
+    alpha: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Input gradient of a packed linear layer: `(grad_out * alpha) @ sign(W)`."""
+    return _C.packed_linear_vjp(grad_out, weight_packed, in_features, alpha)
 
 
 def binary_conv2d(

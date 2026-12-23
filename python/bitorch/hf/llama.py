@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .. import functional as BF
+from ..nn.bayes import BayesBinaryLinear
 from ..nn.lora import BinaryLoRALinear
 from .packed_linear import PackedBitLinear
 
@@ -50,6 +51,11 @@ class BitLlamaConfig:
 
     @classmethod
     def from_hf_dict(cls, d: dict, quant_mode: str = "w1a8", lora_rank: int = 0) -> "BitLlamaConfig":
+        # Newer configs nest RoPE settings under "rope_parameters"; older ones use "rope_scaling".
+        rope = d.get("rope_parameters") or d.get("rope_scaling") or {}
+        rope_type = rope.get("rope_type", rope.get("type", "default"))
+        if rope_type != "default":
+            raise ValueError(f"RoPE scaling type '{rope_type}' is not supported")
         eos = d.get("eos_token_id", 2)
         if isinstance(eos, list):
             eos = eos[0] if eos else 2
@@ -65,10 +71,10 @@ class BitLlamaConfig:
             intermediate_size=int(d.get("intermediate_size", 1536)),
             num_hidden_layers=int(d.get("num_hidden_layers", 12)),
             num_attention_heads=n_heads,
-            num_key_value_heads=int(d.get("num_key_value_heads", n_heads)),
-            head_dim=int(d.get("head_dim", h_size // n_heads)),
+            num_key_value_heads=int(d.get("num_key_value_heads") or n_heads),
+            head_dim=int(d.get("head_dim") or h_size // n_heads),
             rms_norm_eps=float(d.get("rms_norm_eps", 1e-5)),
-            rope_theta=float(d.get("rope_theta", 10000.0)),
+            rope_theta=float(d.get("rope_theta") or rope.get("rope_theta") or 10000.0),
             max_position_embeddings=int(d.get("max_position_embeddings", 2048)),
             tie_word_embeddings=bool(d.get("tie_word_embeddings", True)),
             attention_bias=bool(d.get("attention_bias", m_type == "qwen2")),
@@ -268,7 +274,9 @@ class BitLlamaForCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         kv_caches: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        last_logits_only: bool = False,
     ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
+        """Returns (logits [B, T, V] or [B, 1, V] with `last_logits_only`, new KV caches)."""
         _, T = input_ids.shape
         offset = kv_caches[0][0].shape[2] if (kv_caches is not None and len(kv_caches) > 0) else 0
         x = self.embed_tokens(input_ids).float()
@@ -290,6 +298,8 @@ class BitLlamaForCausalLM(nn.Module):
                 x, c_i = layer(x, cos, sin, cache_i)
                 new_caches.append(c_i)
 
+        if last_logits_only:  # the FP32 vocabulary projection is the costliest layer
+            x = x[:, -1:]
         x = self.norm(x)
         if self.lm_head is None:
             w = self.embed_tokens.weight
@@ -314,9 +324,9 @@ class BitLlamaForCausalLM(nn.Module):
         if eos_token_id is None:
             eos_token_id = self.config.eos_token_id
         generated = input_ids
-        logits, kv_caches = self.forward(generated, kv_caches=None)
+        logits, kv_caches = self.forward(generated, kv_caches=None, last_logits_only=True)
 
-        for _ in range(max_new_tokens):
+        for step in range(max_new_tokens):
             next_logits = logits[:, -1, :].float()
             if repetition_penalty != 1.0:
                 for b in range(generated.size(0)):
@@ -345,7 +355,9 @@ class BitLlamaForCausalLM(nn.Module):
                 next_tok = torch.multinomial(probs, num_samples=1)
 
             generated = torch.cat([generated, next_tok], dim=1)
-            if generated.size(0) == 1 and int(next_tok.item()) == eos_token_id:
+            if step == max_new_tokens - 1 or (
+                generated.size(0) == 1 and int(next_tok.item()) == eos_token_id
+            ):
                 break
             logits, kv_caches = self.forward(next_tok, kv_caches=kv_caches)
 
@@ -386,14 +398,10 @@ class BitLlamaForCausalLM(nn.Module):
         """Export model + config + tokenizer to a single portable .bitorch file."""
         sd = {}
         for name, mod in self.named_modules():
-            if isinstance(mod, (PackedBitLinear, BinaryLoRALinear)):
+            if isinstance(mod, (PackedBitLinear, BinaryLoRALinear, BayesBinaryLinear)):
                 # Normalize w_packed to CPU int64 so file is portable across CPU & CUDA
-                if mod.w_packed.is_cuda:
-                    w_cpu = BF.unpack_bits(mod.w_packed, mod.in_features).cpu()
-                    wp_cpu = BF.pack_bits(w_cpu)
-                else:
-                    wp_cpu = mod.w_packed.detach().cpu()
-                sd[f"{name}.w_packed"] = wp_cpu
+                bits = BF.pack_bits(mod.lam) if isinstance(mod, BayesBinaryLinear) else mod.w_packed
+                sd[f"{name}.w_packed"] = BF.repack_bits(bits.detach(), mod.in_features, "cpu")
                 sd[f"{name}.alpha"] = mod.alpha.detach().cpu().half()
                 if mod.bias is not None:
                     sd[f"{name}.bias"] = mod.bias.detach().cpu().half()
@@ -424,7 +432,7 @@ class BitLlamaForCausalLM(nn.Module):
     @classmethod
     def from_bitorch(cls, path: str, device: Union[str, torch.device] = "cpu") -> "BitLlamaForCausalLM":
         """Load a portable .bitorch model file directly onto CPU or CUDA."""
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         if payload.get("format") != "bitorch-hf-v1":
             raise ValueError(f"Unsupported .bitorch format: {payload.get('format')}")
         cfg = BitLlamaConfig(**payload["config"])
@@ -504,6 +512,9 @@ class BitLlamaForCausalLM(nn.Module):
             cfg.attention_bias = True
         if "model.layers.0.self_attn.q_norm.weight" in key_to_file:
             cfg.qk_norm = True
+        # Configs omit tie_word_embeddings when it equals the architecture's own default.
+        if "tie_word_embeddings" not in hf_cfg:
+            cfg.tie_word_embeddings = "lm_head.weight" not in key_to_file
 
         # Construct model shell on CPU first, then stream-pack each weight tensor
         model = cls(cfg, device="cpu")

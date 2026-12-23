@@ -8,15 +8,20 @@ isolate the training rule cleanly.
 """
 
 import math
-from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .. import functional as BF
+from ._packed import (
+    PackedWeightMixin,
+    reads_child_weights_directly,
+    replace_child,
+    symmetric_padding,
+)
 
 
-class STEBinaryLinear(nn.Linear):
+class STEBinaryLinear(PackedWeightMixin, nn.Linear):
     """
     sign(W) * alpha with configurable STE ('clipped', 'approx_sign', 'identity', 'tanh').
     Supports both W1A32 (binary_activations=False, BitNet/BinaryConnect) and
@@ -37,53 +42,17 @@ class STEBinaryLinear(nn.Linear):
         self.weight._ste = True
         self.alpha = nn.Parameter(torch.full((out_features,), 1.0 / math.sqrt(in_features)))
         nn.init.uniform_(self.weight, -1.0, 1.0)
-        self._frozen = False
-        self._weight_packed: Optional[torch.Tensor] = None
-
-    @torch.no_grad()
-    def freeze(self) -> "STEBinaryLinear":
-        self._weight_packed = BF.pack_bits(self.weight.detach())
-        self._frozen = True
-        return self
-
-    def unfreeze(self) -> "STEBinaryLinear":
-        self._frozen = False
-        self._weight_packed = None
-        return self
-
-    def train(self, mode: bool = True) -> "STEBinaryLinear":
-        super().train(mode)
-        if mode:
-            self.unfreeze()
-        return self
-
-    def _apply(self, fn):
-        self.unfreeze()
-        return super()._apply(fn)
-
-    def packed_weight_bytes(self) -> int:
-        if self._weight_packed is not None:
-            return (
-                self._weight_packed.numel() * self._weight_packed.element_size()
-                + self.alpha.numel() * 4
-            )
-        words = (self.in_features + 63) // 64
-        return self.out_features * words * 8 + self.out_features * 4
+        self._init_packed_cache()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not self.training and not torch.is_grad_enabled():
-            if (
-                not self._frozen
-                or self._weight_packed is None
-                or self._weight_packed.device != x.device
-            ):
-                self.freeze()
+        if self._use_packed():
+            w_packed = self._packed_weight()
             if self.binary_activations:
                 return BF.binary_linear_packed(
-                    x, self._weight_packed, self.in_features, self.alpha, self.bias
+                    x, w_packed, self.in_features, self.alpha, self.bias
                 )
             return BF.w1a32_linear_packed(
-                x, self._weight_packed, self.in_features, self.alpha, self.bias
+                x, w_packed, self.in_features, self.alpha, self.bias
             )
 
         w_bin = BF.sign_ste(self.weight, self.ste) * self.alpha[:, None]
@@ -91,7 +60,7 @@ class STEBinaryLinear(nn.Linear):
         return F.linear(x_in, w_bin, self.bias)
 
 
-class STEBinaryConv2d(nn.Conv2d):
+class STEBinaryConv2d(PackedWeightMixin, nn.Conv2d):
     """STE BinaryConv2d with learnable per-channel alpha and BiTorch packed inference."""
 
     def __init__(
@@ -116,61 +85,18 @@ class STEBinaryConv2d(nn.Conv2d):
         self.weight._ste = True
         self.alpha = nn.Parameter(torch.full((out_channels,), 1.0 / math.sqrt(fan_in)))
         nn.init.uniform_(self.weight, -1.0, 1.0)
-        self._frozen = False
-        self._weight_packed: Optional[torch.Tensor] = None
-
-    @torch.no_grad()
-    def freeze(self) -> "STEBinaryConv2d":
-        w_nhwc = self.weight.detach().permute(0, 2, 3, 1).contiguous().view(self.out_channels, -1)
-        self._weight_packed = BF.pack_bits(w_nhwc)
-        self._frozen = True
-        return self
-
-    def unfreeze(self) -> "STEBinaryConv2d":
-        self._frozen = False
-        self._weight_packed = None
-        return self
-
-    def train(self, mode: bool = True) -> "STEBinaryConv2d":
-        super().train(mode)
-        if mode:
-            self.unfreeze()
-        return self
-
-    def _apply(self, fn):
-        self.unfreeze()
-        return super()._apply(fn)
-
-    def packed_weight_bytes(self) -> int:
-        if self._weight_packed is not None:
-            return (
-                self._weight_packed.numel() * self._weight_packed.element_size()
-                + self.alpha.numel() * 4
-            )
-        K = self.in_channels * self.kernel_size[0] * self.kernel_size[1]
-        words = (K + 63) // 64
-        return self.out_channels * words * 8 + self.out_channels * 4
+        self._init_packed_cache()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (
-            not self.training
-            and not torch.is_grad_enabled()
-            and self.binary_activations
-            and self.groups == 1
-        ):
-            if (
-                not self._frozen
-                or self._weight_packed is None
-                or self._weight_packed.device != x.device
-            ):
-                self.freeze()
+        pad = symmetric_padding(self.padding, self.kernel_size, self.stride, self.dilation)
+        if self._use_packed() and self.binary_activations and self.groups == 1 and pad is not None:
             return BF.binary_conv2d_packed(
                 x,
-                self._weight_packed,
+                self._packed_weight(),
                 self.out_channels,
                 self.kernel_size,
                 self.stride,
-                self.padding,
+                pad,
                 self.dilation,
                 self.alpha,
                 self.bias,
@@ -191,8 +117,10 @@ def ste_binarize(
     for name, mod in list(model.named_modules()):
         for cname, child in list(mod.named_children()):
             full = f"{name}.{cname}" if name else cname
+            if reads_child_weights_directly(mod):
+                continue
             if type(child) is nn.Linear and not any(s in full for s in skip):
-                setattr(
+                replace_child(
                     mod,
                     cname,
                     STEBinaryLinear(

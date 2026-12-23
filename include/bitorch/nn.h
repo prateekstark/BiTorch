@@ -7,6 +7,21 @@
 namespace bitorch {
 namespace nn {
 
+/// Identifies the latent contents a packed weight cache was built from, so in-place
+/// updates (optimizer steps, loading a checkpoint) and device moves invalidate the cache.
+struct LatentVersion {
+    const void* data = nullptr;
+    uint32_t version = 0;
+
+    static LatentVersion of(const torch::Tensor& t) {
+        return {t.unsafeGetTensorImpl()->data(), t.is_inference() ? 0u : static_cast<uint32_t>(t._version())};
+    }
+    bool matches(const torch::Tensor& t) const {
+        const auto now = of(t);
+        return data == now.data && version == now.version;
+    }
+};
+
 // ============================================================================
 // BinaryLinear (mirroring torch::nn::Linear)
 // ============================================================================
@@ -47,6 +62,7 @@ public:
 
 private:
     bool frozen_ = false;
+    LatentVersion packed_from_;
     torch::Tensor weight_packed_;
     torch::Tensor cached_alpha_;
 };
@@ -107,6 +123,7 @@ public:
 
 private:
     bool frozen_ = false;
+    LatentVersion packed_from_;
     torch::Tensor weight_packed_;
     torch::Tensor cached_alpha_;
 };
@@ -202,6 +219,7 @@ public:
 
 private:
     bool frozen_ = false;
+    LatentVersion packed_from_;
     torch::Tensor weight_packed_;
 };
 TORCH_MODULE(BayesBinaryLinear);

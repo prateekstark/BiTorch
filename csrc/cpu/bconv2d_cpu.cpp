@@ -1,16 +1,8 @@
 #include "bitorch/kernels.h"
+#include "panel_avx2.h"
 
 #include <algorithm>
 #include <cstring>
-#include <vector>
-
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
-#if defined(__POPCNT__)
-#include <nmmintrin.h>
-#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -21,136 +13,175 @@ namespace kernels {
 
 namespace {
 
-static inline int32_t popcnt64(uint64_t x) {
-#if defined(__POPCNT__)
-    return static_cast<int32_t>(_mm_popcnt_u64(x));
-#else
-    return __builtin_popcountll(x);
-#endif
+struct ConvShape {
+    int64_t C_in, H, W, C_out, kH, kW;
+    int64_t stride_h, stride_w, pad_h, pad_w, dil_h, dil_w;
+    int64_t H_out, W_out;
+
+    int64_t hw_in() const { return H * W; }
+    int64_t hw_out() const { return H_out * W_out; }
+    int64_t spatial() const { return kH * kW; }
+    int64_t K() const { return C_in * kH * kW; }
+    bool padded() const { return pad_h > 0 || pad_w > 0; }
+};
+
+/// OR the first `bits` bits of `src` (bits past them are 0) into `dst` starting at `offset`.
+inline void append_bits(uint64_t* dst, int64_t offset, const uint64_t* src, int64_t bits) {
+    uint64_t* d = dst + offset / 64;
+    const int shift = static_cast<int>(offset % 64);
+    const int64_t words = num_words_u64(bits);
+    if (shift == 0) {
+        for (int64_t i = 0; i < words; ++i) d[i] |= src[i];
+        return;
+    }
+    for (int64_t i = 0; i < words; ++i) {
+        d[i] |= src[i] << shift;
+        const uint64_t carry = src[i] >> (64 - shift);
+        if (carry != 0) d[i + 1] |= carry;  // d[i + 1] exists whenever a set bit lands there
+    }
 }
 
-// Fast AVX2 contiguous NCHW [C_in, HW] -> HWC bit-packed [HW, C_in/64]
-// Reads 8 contiguous spatial pixels per channel with _mm256_loadu_ps -> zero strided cache misses!
-static void pack_nchw_to_hwc_aligned64(
-    const float* __restrict__ in_b,
-    uint64_t* __restrict__ out_hwc,
-    int64_t C_in,
-    int64_t HW_in) {
-    const int64_t c_words = C_in / 64;
-    const int64_t p_blocks = HW_in / 8;
+/// Number of set bits in [begin, begin + count) of a packed row.
+inline int32_t popcount_range(const uint64_t* row, int64_t begin, int64_t count) {
+    int32_t ones = 0;
+    while (count > 0) {
+        const int64_t bit = begin % 64;
+        const int64_t take = std::min<int64_t>(64 - bit, count);
+        uint64_t w = row[begin / 64] >> bit;
+        if (take < 64) w &= (uint64_t(1) << take) - 1;
+        ones += __builtin_popcountll(w);
+        begin += take;
+        count -= take;
+    }
+    return ones;
+}
 
-    #pragma omp parallel for schedule(static) if(HW_in * c_words >= 1024)
-    for (int64_t pb = 0; pb < p_blocks; ++pb) {
-        const int64_t p0 = pb * 8;
+/// sums[s * C_out + o] = sum of the +-1 weights of output channel o at kernel position s.
+void weight_spatial_sums(const uint64_t* w_packed, const ConvShape& c, float* sums) {
+    const int64_t words = num_words_u64(c.K());
+    #pragma omp parallel for schedule(static) if(c.C_out * c.K() >= 262144)
+    for (int64_t o = 0; o < c.C_out; ++o) {
+        for (int64_t s = 0; s < c.spatial(); ++s) {
+            const int32_t ones = popcount_range(w_packed + o * words, s * c.C_in, c.C_in);
+            sums[s * c.C_out + o] = static_cast<float>(2 * ones - c.C_in);
+        }
+    }
+}
+
+/// Cache-blocked transpose [HW, C] -> [C, HW].
+void transpose_hwc_to_chw(const float* __restrict__ src, float* __restrict__ dst, int64_t HW, int64_t C) {
+    #pragma omp parallel for schedule(static) if(C * HW >= 16384)
+    for (int64_t o0 = 0; o0 < C; o0 += 8) {
+        const int64_t o_end = std::min(o0 + 8, C);
+        int64_t p = 0;
 #if defined(__AVX2__)
-        const __m256 vzero = _mm256_setzero_ps();
-#endif
-        for (int64_t cw = 0; cw < c_words; ++cw) {
-            uint64_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            const int64_t c0 = cw * 64;
-            for (int64_t bit = 0; bit < 64; ++bit) {
-                const float* row = in_b + (c0 + bit) * HW_in + p0;
-#if defined(__AVX2__)
-                uint32_t m = static_cast<uint32_t>(
-                    _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row), vzero, _CMP_GE_OQ)));
-                const uint64_t bmask = uint64_t(1) << bit;
-                if (m & 1u)   acc[0] |= bmask;
-                if (m & 2u)   acc[1] |= bmask;
-                if (m & 4u)   acc[2] |= bmask;
-                if (m & 8u)   acc[3] |= bmask;
-                if (m & 16u)  acc[4] |= bmask;
-                if (m & 32u)  acc[5] |= bmask;
-                if (m & 64u)  acc[6] |= bmask;
-                if (m & 128u) acc[7] |= bmask;
-#else
-                const uint64_t bmask = uint64_t(1) << bit;
-                for (int k = 0; k < 8; ++k) {
-                    if (row[k] >= 0.0f) acc[k] |= bmask;
+        if (o_end - o0 == 8) {
+            for (; p + 8 <= HW; p += 8) {
+                __m256 r[8], t[8];
+                for (int i = 0; i < 4; ++i) {
+                    const float* a = src + (p + i) * C + o0;
+                    const float* b = src + (p + i + 4) * C + o0;
+                    r[i] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(a)), _mm_loadu_ps(b), 1);
+                    r[i + 4] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(a + 4)), _mm_loadu_ps(b + 4), 1);
                 }
-#endif
-            }
-            for (int k = 0; k < 8; ++k) {
-                out_hwc[(p0 + k) * c_words + cw] = acc[k];
+                for (int h = 0; h < 8; h += 4) {
+                    t[0] = _mm256_unpacklo_ps(r[h], r[h + 1]);
+                    t[1] = _mm256_unpackhi_ps(r[h], r[h + 1]);
+                    t[2] = _mm256_unpacklo_ps(r[h + 2], r[h + 3]);
+                    t[3] = _mm256_unpackhi_ps(r[h + 2], r[h + 3]);
+                    _mm256_storeu_ps(dst + (o0 + h + 0) * HW + p, _mm256_shuffle_ps(t[0], t[2], 0x44));
+                    _mm256_storeu_ps(dst + (o0 + h + 1) * HW + p, _mm256_shuffle_ps(t[0], t[2], 0xEE));
+                    _mm256_storeu_ps(dst + (o0 + h + 2) * HW + p, _mm256_shuffle_ps(t[1], t[3], 0x44));
+                    _mm256_storeu_ps(dst + (o0 + h + 3) * HW + p, _mm256_shuffle_ps(t[1], t[3], 0xEE));
+                }
             }
         }
-    }
-
-    // Tail pixels (< 8)
-    for (int64_t p = p_blocks * 8; p < HW_in; ++p) {
-        uint64_t* dst = out_hwc + p * c_words;
-        for (int64_t cw = 0; cw < c_words; ++cw) {
-            uint64_t bits = 0;
-            const int64_t c0 = cw * 64;
-            for (int64_t bit = 0; bit < 64; ++bit) {
-                if (in_b[(c0 + bit) * HW_in + p] >= 0.0f) {
-                    bits |= (uint64_t(1) << bit);
-                }
-            }
-            dst[cw] = bits;
+#endif
+        for (; p < HW; ++p) {
+            for (int64_t o = o0; o < o_end; ++o) dst[o * HW + p] = src[p * C + o];
         }
     }
 }
 
-// Cache-blocked transpose [HW_out, C_out] -> [C_out, HW_out]
-static void transpose_hwc_to_chw(
-    const float* __restrict__ src,
-    float* __restrict__ dst,
-    int64_t HW,
-    int64_t C) {
-    constexpr int64_t BLK = 16;
-    #pragma omp parallel for schedule(static) if(C * HW >= 8192)
-    for (int64_t o0 = 0; o0 < C; o0 += BLK) {
-        const int64_t o_end = std::min(o0 + BLK, C);
-        for (int64_t p0 = 0; p0 < HW; p0 += BLK) {
-            const int64_t p_end = std::min(p0 + BLK, HW);
-            for (int64_t o = o0; o < o_end; ++o) {
-                float* drow = dst + o * HW;
-                for (int64_t p = p0; p < p_end; ++p) {
-                    drow[p] = src[p * C + o];
+/// Gather the packed channel bits under the kernel window of every output pixel:
+/// pixels [HW_in, words(C_in)] -> cols [HW_out, words(K)]. Padding is filled with +1 bits
+/// and compensated for in subtract_padding().
+void bit_im2col(const uint64_t* pixels, uint64_t* cols, const ConvShape& c) {
+    const int64_t c_words = num_words_u64(c.C_in);
+    const int64_t k_words = num_words_u64(c.K());
+    const bool aligned = c.C_in % 64 == 0;
+    uint64_t* ones = scratch<uint64_t, struct ConvOnes>(c_words);
+    std::fill_n(ones, c_words, ~uint64_t(0));
+    if (!aligned) ones[c_words - 1] = (uint64_t(1) << (c.C_in % 64)) - 1;
+
+    #pragma omp parallel for schedule(static) if(c.hw_out() * k_words >= 2048)
+    for (int64_t oh = 0; oh < c.H_out; ++oh) {
+        uint64_t* dst = cols + oh * c.W_out * k_words;
+        if (!aligned) std::fill_n(dst, c.W_out * k_words, uint64_t(0));
+        for (int64_t ow = 0; ow < c.W_out; ++ow, dst += k_words) {
+            int64_t s = 0;
+            for (int64_t kh = 0; kh < c.kH; ++kh) {
+                const int64_t ih = oh * c.stride_h - c.pad_h + kh * c.dil_h;
+                for (int64_t kw = 0; kw < c.kW; ++kw, ++s) {
+                    const int64_t iw = ow * c.stride_w - c.pad_w + kw * c.dil_w;
+                    const bool inside = ih >= 0 && ih < c.H && iw >= 0 && iw < c.W;
+                    const uint64_t* src = inside ? pixels + (ih * c.W + iw) * c_words : ones;
+                    if (aligned) {
+                        for (int64_t i = 0; i < c_words; ++i) dst[s * c_words + i] = src[i];
+                    } else {
+                        append_bits(dst, s * c.C_in, src, c.C_in);
+                    }
                 }
             }
         }
     }
 }
 
-static void compute_weight_spatial_sums(
-    const uint64_t* w_packed,
-    int64_t C_out, int64_t C_in, int64_t kH, int64_t kW,
-    std::vector<int32_t>& w_sums) {
-    const int64_t K = kH * kW * C_in;
-    const int64_t K_words = num_words_u64(K);
-    const int64_t spatial = kH * kW;
-    w_sums.resize(static_cast<size_t>(C_out * spatial));
-
-    if (C_in % 64 == 0) {
-        const int64_t c_words = C_in / 64;
-        #pragma omp parallel for schedule(static) if(C_out * spatial >= 256)
-        for (int64_t o = 0; o < C_out; ++o) {
-            const uint64_t* w_row = w_packed + o * K_words;
-            for (int64_t s = 0; s < spatial; ++s) {
-                int32_t ones = 0;
-                const uint64_t* blk = w_row + s * c_words;
-                for (int64_t cw = 0; cw < c_words; ++cw) {
-                    ones += popcnt64(blk[cw]);
+/// Zero padding contributes 0, but bit_im2col() filled it with +1: remove those weight sums.
+void subtract_padding(float* out, const float* sums, const float* alpha, const ConvShape& c) {
+    #pragma omp parallel for schedule(static) if(c.hw_out() * c.C_out >= 32768)
+    for (int64_t oh = 0; oh < c.H_out; ++oh) {
+        for (int64_t ow = 0; ow < c.W_out; ++ow) {
+            float* row = out + (oh * c.W_out + ow) * c.C_out;
+            for (int64_t kh = 0; kh < c.kH; ++kh) {
+                const int64_t ih = oh * c.stride_h - c.pad_h + kh * c.dil_h;
+                const bool row_outside = ih < 0 || ih >= c.H;
+                for (int64_t kw = 0; kw < c.kW; ++kw) {
+                    const int64_t iw = ow * c.stride_w - c.pad_w + kw * c.dil_w;
+                    if (!row_outside && iw >= 0 && iw < c.W) continue;
+                    const float* sum = sums + (kh * c.kW + kw) * c.C_out;
+                    if (alpha) {
+                        for (int64_t o = 0; o < c.C_out; ++o) row[o] -= alpha[o] * sum[o];
+                    } else {
+                        for (int64_t o = 0; o < c.C_out; ++o) row[o] -= sum[o];
+                    }
                 }
-                w_sums[o * spatial + s] = 2 * ones - static_cast<int32_t>(C_in);
-            }
-        }
-    } else {
-        #pragma omp parallel for schedule(static) if(C_out * spatial >= 256)
-        for (int64_t o = 0; o < C_out; ++o) {
-            const uint64_t* w_row = w_packed + o * K_words;
-            for (int64_t s = 0; s < spatial; ++s) {
-                int64_t bit_start = s * C_in;
-                int32_t ones = 0;
-                for (int64_t c = 0; c < C_in; ++c) {
-                    int64_t bit_idx = bit_start + c;
-                    ones += static_cast<int32_t>((w_row[bit_idx >> 6] >> (bit_idx & 63)) & 1ULL);
-                }
-                w_sums[o * spatial + s] = 2 * ones - static_cast<int32_t>(C_in);
             }
         }
     }
+}
+
+void conv_image(
+    const float* input, const uint64_t* w_packed, const float* alpha, const float* bias,
+    const float* sums, float* output, const ConvShape& c) {
+    // Pack each channel plane, then bit-transpose so every pixel holds its channel bits.
+    uint64_t* planes = scratch<uint64_t, struct ConvPlanes>(c.C_in * num_words_u64(c.hw_in()));
+    uint64_t* pixels = scratch<uint64_t, struct ConvPixels>(c.hw_in() * num_words_u64(c.C_in));
+    pack_bits_cpu(input, planes, c.C_in, c.hw_in());
+    transpose_bits_cpu(planes, pixels, c.C_in, c.hw_in());
+
+    const bool pointwise = c.spatial() == 1 && c.stride_h == 1 && c.stride_w == 1 && !c.padded();
+    const uint64_t* cols = pixels;
+    if (!pointwise) {
+        uint64_t* gathered = scratch<uint64_t, struct ConvCols>(c.hw_out() * num_words_u64(c.K()));
+        bit_im2col(pixels, gathered, c);
+        cols = gathered;
+    }
+
+    float* out_hwc = scratch<float, struct ConvOut>(c.hw_out() * c.C_out);
+    bgemm_cpu(cols, w_packed, out_hwc, alpha, bias, c.hw_out(), c.C_out, c.K());
+    if (c.padded()) subtract_padding(out_hwc, sums, alpha, c);
+    transpose_hwc_to_chw(out_hwc, output, c.hw_out(), c.C_out);
 }
 
 } // anonymous namespace
@@ -167,162 +198,30 @@ void bconv2d_forward_cpu(
     int64_t pad_h, int64_t pad_w,
     int64_t dil_h, int64_t dil_w) {
 
-    const int64_t H_out = (H + 2 * pad_h - dil_h * (kH - 1) - 1) / stride_h + 1;
-    const int64_t W_out = (W + 2 * pad_w - dil_w * (kW - 1) - 1) / stride_w + 1;
-    const int64_t HW_in = H * W;
-    const int64_t HW_out = H_out * W_out;
-    const int64_t K = C_in * kH * kW;
-    const int64_t K_words = num_words_u64(K);
+    ConvShape c{C_in, H, W, C_out, kH, kW, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, 0, 0};
+    c.H_out = (H + 2 * pad_h - dil_h * (kH - 1) - 1) / stride_h + 1;
+    c.W_out = (W + 2 * pad_w - dil_w * (kW - 1) - 1) / stride_w + 1;
 
-    // Thread-local scratch buffers eliminate repeated heap malloc/free overhead
-    static thread_local std::vector<int32_t> w_sums;
-    static thread_local std::vector<uint64_t> col_packed;
-    static thread_local std::vector<float> out_nhwc;
-    static thread_local std::vector<uint64_t> in_hwc_packed;
-    static thread_local std::vector<float> in_hwc_fp32;
-
-    const bool has_padding = (pad_h > 0 || pad_w > 0);
-    if (has_padding) {
-        compute_weight_spatial_sums(w_packed, C_out, C_in, kH, kW, w_sums);
+    float* sums = nullptr;
+    if (c.padded()) {
+        sums = scratch<float, struct ConvWeightSums>(c.spatial() * C_out);
+        weight_spatial_sums(w_packed, c, sums);
     }
+    const auto run = [&](int64_t b) {
+        conv_image(input + b * C_in * c.hw_in(), w_packed, alpha, bias, sums, output + b * C_out * c.hw_out(), c);
+    };
 
-    const bool aligned_cin = (C_in % 64 == 0);
-    const bool is_1x1_direct = (kH == 1 && kW == 1 && stride_h == 1 && stride_w == 1 && !has_padding);
-
-    if (!is_1x1_direct || !aligned_cin) {
-        col_packed.resize(static_cast<size_t>(HW_out * K_words));
-    }
-    out_nhwc.resize(static_cast<size_t>(HW_out * C_out));
-
-    if (aligned_cin) {
-        in_hwc_packed.resize(static_cast<size_t>(HW_in * (C_in / 64)));
-    } else {
-        in_hwc_fp32.resize(static_cast<size_t>(HW_in * C_in));
-    }
-
-    // Capture raw pointers from master thread's thread_local scratch buffers
-    // BEFORE entering OpenMP parallel regions (worker threads have separate TLS!).
-    uint64_t* col_ptr = col_packed.data();
-    float* out_nhwc_ptr = out_nhwc.data();
-    uint64_t* in_hwc_packed_ptr = in_hwc_packed.data();
-    float* in_hwc_fp32_ptr = in_hwc_fp32.data();
-    const int32_t* w_sums_ptr = w_sums.data();
-
-    for (int64_t b = 0; b < B; ++b) {
-        const float* in_b = input + b * C_in * HW_in;
-        float* out_b = output + b * C_out * HW_out;
-
-        if (aligned_cin) {
-            const int64_t c_words = C_in / 64;
-            pack_nchw_to_hwc_aligned64(in_b, in_hwc_packed_ptr, C_in, HW_in);
-
-            if (is_1x1_direct) {
-                bgemm_cpu(
-                    in_hwc_packed_ptr, w_packed, out_nhwc_ptr,
-                    alpha, bias, HW_out, C_out, K);
-            } else {
-                #pragma omp parallel for schedule(static) if(HW_out >= 64)
-                for (int64_t oh = 0; oh < H_out; ++oh) {
-                    for (int64_t ow = 0; ow < W_out; ++ow) {
-                        uint64_t* col_row = col_ptr + (oh * W_out + ow) * K_words;
-                        int64_t s = 0;
-                        for (int64_t kh = 0; kh < kH; ++kh) {
-                            const int64_t ih = oh * stride_h - pad_h + kh * dil_h;
-                            for (int64_t kw = 0; kw < kW; ++kw, ++s) {
-                                const int64_t iw = ow * stride_w - pad_w + kw * dil_w;
-                                uint64_t* dst = col_row + s * c_words;
-                                if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
-                                    std::memcpy(dst, in_hwc_packed_ptr + (ih * W + iw) * c_words,
-                                                static_cast<size_t>(c_words) * sizeof(uint64_t));
-                                } else {
-                                    std::memset(dst, 0xFF, static_cast<size_t>(c_words) * sizeof(uint64_t));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                bgemm_cpu(
-                    col_ptr, w_packed, out_nhwc_ptr,
-                    alpha, bias, HW_out, C_out, K);
-            }
-        } else {
-            #pragma omp parallel for schedule(static) if(HW_in * C_in >= 8192)
-            for (int64_t p = 0; p < HW_in; ++p) {
-                float* dst = in_hwc_fp32_ptr + p * C_in;
-                for (int64_t c = 0; c < C_in; ++c) {
-                    dst[c] = in_b[c * HW_in + p];
-                }
-            }
-
-            if (is_1x1_direct) {
-                pack_bits_cpu(in_hwc_fp32_ptr, col_ptr, HW_out, K);
-            } else {
-                #pragma omp parallel if(HW_out >= 32)
-                {
-                    std::vector<float> patch_buf(static_cast<size_t>(K));
-                    #pragma omp for schedule(static)
-                    for (int64_t oh = 0; oh < H_out; ++oh) {
-                        for (int64_t ow = 0; ow < W_out; ++ow) {
-                            float* dst = patch_buf.data();
-                            for (int64_t kh = 0; kh < kH; ++kh) {
-                                const int64_t ih = oh * stride_h - pad_h + kh * dil_h;
-                                for (int64_t kw = 0; kw < kW; ++kw) {
-                                    const int64_t iw = ow * stride_w - pad_w + kw * dil_w;
-                                    if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
-                                        std::memcpy(dst, in_hwc_fp32_ptr + (ih * W + iw) * C_in,
-                                                    static_cast<size_t>(C_in) * sizeof(float));
-                                    } else {
-                                        std::fill(dst, dst + C_in, 1.0f);
-                                    }
-                                    dst += C_in;
-                                }
-                            }
-                            pack_bits_cpu(patch_buf.data(),
-                                          col_ptr + (oh * W_out + ow) * K_words,
-                                          1, K);
-                        }
-                    }
-                }
-            }
-
-            bgemm_cpu(
-                col_ptr, w_packed, out_nhwc_ptr,
-                alpha, bias, HW_out, C_out, K);
-        }
-
-        if (has_padding) {
-            const int64_t spatial = kH * kW;
-            #pragma omp parallel for schedule(static) if(HW_out >= 64)
-            for (int64_t oh = 0; oh < H_out; ++oh) {
-                for (int64_t ow = 0; ow < W_out; ++ow) {
-                    const int64_t ih_min = oh * stride_h - pad_h;
-                    const int64_t ih_max = ih_min + (kH - 1) * dil_h;
-                    const int64_t iw_min = ow * stride_w - pad_w;
-                    const int64_t iw_max = iw_min + (kW - 1) * dil_w;
-                    if (ih_min >= 0 && ih_max < H && iw_min >= 0 && iw_max < W) {
-                        continue;
-                    }
-                    float* out_row = out_nhwc_ptr + (oh * W_out + ow) * C_out;
-                    for (int64_t kh = 0; kh < kH; ++kh) {
-                        const int64_t ih = ih_min + kh * dil_h;
-                        for (int64_t kw = 0; kw < kW; ++kw) {
-                            const int64_t iw = iw_min + kw * dil_w;
-                            if (ih < 0 || ih >= H || iw < 0 || iw >= W) {
-                                const int64_t s = kh * kW + kw;
-                                for (int64_t o = 0; o < C_out; ++o) {
-                                    const float al = alpha ? alpha[o] : 1.0f;
-                                    out_row[o] -= al * static_cast<float>(w_sums_ptr[o * spatial + s]);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        transpose_hwc_to_chw(out_nhwc_ptr, out_b, HW_out, C_out);
-    }
+    // One image per thread scales best; images that would leave threads idle are run one at a
+    // time with parallelism inside.
+#ifdef _OPENMP
+    const int64_t threads = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+    const int64_t threads = 1;
+#endif
+    const int64_t whole = B / threads * threads;
+    #pragma omp parallel for schedule(dynamic) if(threads > 1 && whole > 0 && whole * c.hw_out() * C_out * c.K() >= 4194304)
+    for (int64_t b = 0; b < whole; ++b) run(b);
+    for (int64_t b = whole; b < B; ++b) run(b);
 }
 
 } // namespace kernels

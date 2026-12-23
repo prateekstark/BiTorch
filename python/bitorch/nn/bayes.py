@@ -11,12 +11,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .. import functional as BF
+from ._packed import (
+    PackedWeightMixin,
+    reads_child_weights_directly,
+    replace_child,
+    symmetric_padding,
+)
 
 MODES = ("sample", "map", "mean")
 
 
-class BayesBinaryMixin:
+class BayesBinaryMixin(PackedWeightMixin):
     """Shared Bayesian Bernoulli posterior logic + BiTorch 1-bit packed MAP inference."""
+
+    _latent_name = "lam"
 
     def _init_binary(
         self,
@@ -40,8 +48,7 @@ class BayesBinaryMixin:
         self.ste = ste
         self.lam_init = lam_init
 
-        self._frozen = False
-        self._weight_packed: Optional[torch.Tensor] = None
+        self._init_packed_cache()
         self.reset_lambda()
 
     @torch.no_grad()
@@ -81,26 +88,6 @@ class BayesBinaryMixin:
         std = var.float().clamp_min(1e-8).sqrt().to(mean.dtype)
         return mean + self.noise * std * torch.randn_like(mean)
 
-    def unfreeze(self):
-        self._frozen = False
-        self._weight_packed = None
-        return self
-
-    @property
-    def is_frozen(self) -> bool:
-        return self._frozen
-
-    def packed_weight_bytes(self) -> int:
-        if self._weight_packed is not None:
-            return (
-                self._weight_packed.numel() * self._weight_packed.element_size()
-                + self.alpha.numel() * 4
-            )
-        rows = self.lam.size(0)
-        cols = self.lam.numel() // rows
-        words = (cols + 63) // 64
-        return rows * words * 8 + rows * 4
-
 
 class BayesBinaryLinear(BayesBinaryMixin, nn.Linear):
     """
@@ -125,36 +112,15 @@ class BayesBinaryLinear(BayesBinaryMixin, nn.Linear):
         self.register_parameter("weight", None)
         self._init_binary(shape, in_features, out_features, lam_init, tau, binary_activations, lrt, ste)
 
-    @torch.no_grad()
-    def freeze(self) -> "BayesBinaryLinear":
-        self._weight_packed = BF.pack_bits(self.lam.detach())
-        self._frozen = True
-        return self
-
-    def train(self, mode: bool = True) -> "BayesBinaryLinear":
-        super().train(mode)
-        if mode:
-            self.unfreeze()
-        return self
-
-    def _apply(self, fn):
-        self.unfreeze()
-        return super()._apply(fn)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not self.training and not torch.is_grad_enabled() and self.mode == "map":
-            if (
-                not self._frozen
-                or self._weight_packed is None
-                or self._weight_packed.device != x.device
-            ):
-                self.freeze()
+        if self._use_packed() and self.mode == "map":
+            w_packed = self._packed_weight()
             if self.binary_activations:
                 return BF.binary_linear_packed(
-                    x, self._weight_packed, self.in_features, self.alpha, self.bias
+                    x, w_packed, self.in_features, self.alpha, self.bias
                 )
             return BF.w1a32_linear_packed(
-                x, self._weight_packed, self.in_features, self.alpha, self.bias
+                x, w_packed, self.in_features, self.alpha, self.bias
             )
 
         x_in = BF.sign_ste(x, self.ste) if self.binary_activations else x
@@ -194,44 +160,22 @@ class BayesBinaryConv2d(BayesBinaryMixin, nn.Conv2d):
         fan_in = shape[1] * shape[2] * shape[3]
         self._init_binary(shape, fan_in, out_channels, lam_init, tau, binary_activations, lrt, ste)
 
-    @torch.no_grad()
-    def freeze(self) -> "BayesBinaryConv2d":
-        w_nhwc = self.lam.detach().permute(0, 2, 3, 1).contiguous().view(self.out_channels, -1)
-        self._weight_packed = BF.pack_bits(w_nhwc)
-        self._frozen = True
-        return self
-
-    def train(self, mode: bool = True) -> "BayesBinaryConv2d":
-        super().train(mode)
-        if mode:
-            self.unfreeze()
-        return self
-
-    def _apply(self, fn):
-        self.unfreeze()
-        return super()._apply(fn)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pad = symmetric_padding(self.padding, self.kernel_size, self.stride, self.dilation)
         if (
-            not self.training
-            and not torch.is_grad_enabled()
+            self._use_packed()
             and self.mode == "map"
             and self.binary_activations
             and self.groups == 1
+            and pad is not None
         ):
-            if (
-                not self._frozen
-                or self._weight_packed is None
-                or self._weight_packed.device != x.device
-            ):
-                self.freeze()
             return BF.binary_conv2d_packed(
                 x,
-                self._weight_packed,
+                self._packed_weight(),
                 self.out_channels,
                 self.kernel_size,
                 self.stride,
-                self.padding,
+                pad,
                 self.dilation,
                 self.alpha,
                 self.bias,
@@ -281,6 +225,8 @@ def bayes_binarize(
     _prefix: str = "",
 ) -> nn.Module:
     """Replace nn.Linear / nn.Conv2d layers with BiTorch BayesBinaryLinear / BayesBinaryConv2d."""
+    if reads_child_weights_directly(model):
+        return model
     for name, child in list(model.named_children()):
         full = _prefix + name
         if any(s in full for s in skip):
@@ -323,7 +269,7 @@ def bayes_binarize(
                     new.reset_lambda(from_weight=w)
                     dims = tuple(range(1, w.dim()))
                     new.alpha.copy_(w.abs().mean(dim=dims))
-            setattr(model, name, new)
+            replace_child(model, name, new)
         else:
             bayes_binarize(
                 child, skip, lam_init, tau, binary_activations, lrt, init_from_weights, min_features, full + "."

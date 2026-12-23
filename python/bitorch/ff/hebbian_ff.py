@@ -13,9 +13,10 @@ import torch.nn.functional as F
 
 from .. import _C
 from .. import functional as BF
+from ..nn._packed import PackedBufferMixin
 
 
-class PureBitHebbianFFLinear(nn.Module):
+class PureBitHebbianFFLinear(PackedBufferMixin, nn.Module):
     """
     A pure 1-bit Forward-Forward layer trained with ZERO autograd and ZERO FP32 weights.
     Stores ONLY:
@@ -53,19 +54,6 @@ class PureBitHebbianFFLinear(nn.Module):
             self.register_buffer("bias", torch.zeros(out_features, device=device))
         else:
             self.register_buffer("bias", None)
-
-    def _apply(self, fn):
-        old_packed = self.w_packed
-        self._buffers["w_packed"] = None
-        super()._apply(fn)
-        new_dev = self.momentum.device
-        if old_packed is not None:
-            if new_dev != old_packed.device:
-                old_w = BF.unpack_bits(old_packed, self.in_features)
-                self._buffers["w_packed"] = BF.pack_bits(old_w.to(new_dev))
-            else:
-                self._buffers["w_packed"] = old_packed
-        return self
 
     def packed_weight_bytes(self) -> int:
         b = self.w_packed.numel() * self.w_packed.element_size() + self.alpha.numel() * 4

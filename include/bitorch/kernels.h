@@ -36,7 +36,14 @@ void unpack_bits_cpu(
     int64_t rows,
     int64_t cols);
 
-/// High-performance cache-tiled XNOR-POPCNT GEMM on CPU:
+/// Transpose a bit matrix: [rows, ceil(cols/64)] -> [cols, ceil(rows/64)] (tail bits are 0).
+void transpose_bits_cpu(
+    const uint64_t* input,
+    uint64_t* output,
+    int64_t rows,
+    int64_t cols);
+
+/// XNOR-POPCNT GEMM on CPU:
 ///   C[m, n] = alpha[n] * (K - 2 * popcount(A_packed[m, :] ^ B_packed[n, :])) + bias[n]
 /// where:
 ///   A_packed: [M, K_words] (uint64_t)
@@ -44,6 +51,8 @@ void unpack_bits_cpu(
 ///   C:        [M, N] (float)
 ///   alpha:    optional [N] scaling factors (nullptr => 1.0f)
 ///   bias:     optional [N] bias terms (nullptr => 0.0f)
+/// Blocks of activation rows look up Hamming distances for 32 weight rows at a time;
+/// batches of a few rows use a Harley-Seal popcount instead.
 void bgemm_cpu(
     const uint64_t* A_packed,
     const uint64_t* B_packed,
@@ -54,9 +63,9 @@ void bgemm_cpu(
     int64_t N,
     int64_t K);
 
-/// High-performance W1A32 GEMM on CPU (FP32 activations A x 1-bit packed weights B):
+/// W1A32 GEMM on CPU (FP32 activations A x 1-bit packed weights B):
 ///   C[m, n] = alpha[n] * sum_k (A[m, k] * sign(B_packed[n, k])) + bias[n]
-/// Zero multiplications in inner loop; 32x smaller weight footprint in L1/L2 cache!
+/// Signed sums of 3 activations are tabulated once per row and selected by weight bits.
 void w1a32_gemm_cpu(
     const float* A,
     const uint64_t* B_packed,
@@ -69,6 +78,7 @@ void w1a32_gemm_cpu(
 
 /// High-performance BitNet W1A8 GEMM on CPU (INT8 per-token quantized A x 1-bit packed B):
 ///   C[m, n] = (s_m * alpha[n]) * sum_k (Q_int8[m, k] * sign(B_packed[n, k])) + bias[n]
+/// The integer dot product is exact: sums of 4 activations are tabulated and selected by weight bits.
 void w1a8_gemm_cpu(
     const float* A,
     const uint64_t* B_packed,
@@ -117,21 +127,27 @@ void scale_cols_cpu(
     int64_t M,
     int64_t N);
 
-/// Fused BinaryLinear backward helper on CPU:
-/// Computes grad_input = (grad_out * alpha) @ sign(W) * d_ste(input)
-/// and grad_weight = (grad_out * alpha)^T @ sign(input) (optionally clipped by |W|<=1)
-/// using fast SIMD & cache-friendly ops.
+/// BinaryLinear backward on CPU, from the bits packed in the forward pass:
+///   grad_input  = (grad_out * alpha) @ sign(W) * d_ste(input)
+///   grad_weight = (grad_out * alpha)^T @ sign(input)
+/// Both products are W1A32 GEMMs against bit-transposed operands (no FP32 sign matrices).
 void blinear_backward_cpu(
     const torch::Tensor& grad_output,
     const torch::Tensor& input,
-    const torch::Tensor& weight,
+    const torch::Tensor& input_packed,
+    const torch::Tensor& weight_packed,
     const torch::Tensor& alpha,
-    bool use_weight_scale,
     STEType ste_type,
     bool needs_input_grad,
     bool needs_weight_grad,
     torch::Tensor& grad_input,
     torch::Tensor& grad_weight);
+
+/// CPU backend of packed_linear_vjp for a [M, N] FP32 gradient (alpha already applied).
+torch::Tensor packed_linear_vjp_cpu(
+    const torch::Tensor& grad_out,
+    const torch::Tensor& weight_packed,
+    int64_t in_features);
 
 // ============================================================================
 // CUDA Kernels (Warp-Ballot Pack + Shared-Memory Tiled __popc GEMM)
@@ -185,9 +201,12 @@ void w1a32_gemm_cuda(
     int64_t K);
 
 /// BitNet W1A8 GEMM on CUDA (INT8 per-token quantized A x 1-bit packed B).
+/// Activations are split into 8 bit planes so that every 32 MACs take 8 __popc instructions.
+/// Scratch: planes [M, 8, words(K)], q_sums [M], scales [M].
 void w1a8_gemm_cuda(
     const float* A,
-    int8_t* Q_scratch,
+    uint32_t* planes_scratch,
+    int32_t* q_sums_scratch,
     float* scales_scratch,
     const uint32_t* B_packed,
     float* C,
@@ -270,6 +289,14 @@ torch::Tensor w1a8_linear_packed(
     int64_t in_features,
     const c10::optional<torch::Tensor>& alpha = c10::nullopt,
     const c10::optional<torch::Tensor>& bias = c10::nullopt);
+
+/// Gradient of a packed linear layer w.r.t. its input: (grad_out * alpha) @ sign(W).
+/// grad_out: [..., N] FP32, weight_packed: [N, words(in_features)]. Returns [..., in_features].
+torch::Tensor packed_linear_vjp(
+    const torch::Tensor& grad_out,
+    const torch::Tensor& weight_packed,
+    int64_t in_features,
+    const c10::optional<torch::Tensor>& alpha = c10::nullopt);
 
 /// Unified BinaryLinear forward (from FP32 input + pre-packed weight).
 torch::Tensor blinear_forward_packed(

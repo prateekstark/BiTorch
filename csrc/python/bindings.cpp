@@ -95,6 +95,14 @@ PYBIND11_MODULE(_C, m) {
           py::arg("bias") = c10::nullopt,
           "Fast BitNet W1A8 (1-bit packed weights x per-token INT8 activations) linear kernel");
 
+    m.def("packed_linear_vjp",
+          &bitorch::kernels::packed_linear_vjp,
+          py::arg("grad_out"),
+          py::arg("weight_packed"),
+          py::arg("in_features"),
+          py::arg("alpha") = c10::nullopt,
+          "Input gradient of a packed linear layer: (grad_out * alpha) @ sign(W)");
+
     m.def("binary_conv2d",
           [](const torch::Tensor& input,
              const torch::Tensor& weight,

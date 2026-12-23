@@ -2,11 +2,23 @@
 #include "bitorch/kernels.h"
 
 #include <ATen/ops/convolution_backward.h>
+#include <c10/core/DeviceGuard.h>
 
 namespace bitorch {
 namespace functional {
 
 namespace {
+
+/// Autograd-tracked cast so half / bfloat16 (AMP) and double tensors work like in torch.nn.
+torch::Tensor to_f32(const torch::Tensor& t) {
+    TORCH_CHECK(t.is_floating_point(), "BiTorch expects floating-point tensors, got ", t.dtype());
+    return t.to(torch::kFloat32);
+}
+
+c10::OptionalDeviceGuard cuda_guard(const torch::Tensor& t) {
+    return c10::OptionalDeviceGuard(
+        t.is_cuda() ? c10::optional<c10::Device>(t.device()) : c10::nullopt);
+}
 
 // ============================================================================
 // SignSTEFn: Autograd Function for sign(x) with configurable STE
@@ -17,7 +29,6 @@ public:
         torch::autograd::AutogradContext* ctx,
         const torch::Tensor& input,
         int64_t ste_type_int) {
-        TORCH_CHECK(input.dtype() == torch::kFloat32, "BiTorch sign_ste expects float32 input");
         ctx->save_for_backward({input});
         ctx->saved_data["ste_type"] = ste_type_int;
 
@@ -75,11 +86,12 @@ public:
         bool weight_scale,
         int64_t ste_type_int) {
 
-        TORCH_CHECK(input.dtype() == torch::kFloat32 && weight.dtype() == torch::kFloat32,
-                    "BiTorch binary_linear expects float32 tensors");
         TORCH_CHECK(input.device() == weight.device(),
                     "BiTorch binary_linear input and weight must be on the same device");
         const int64_t in_features = weight.size(1);
+        TORCH_CHECK(input.dim() >= 1 && input.size(-1) == in_features,
+                    "BiTorch binary_linear: input last dim (", input.size(-1),
+                    ") != in_features (", in_features, ")");
         auto in_2d = input.contiguous().view({-1, in_features});
         auto a_packed = kernels::pack_tensor(in_2d);
 
@@ -99,7 +111,10 @@ public:
 
         auto out_2d = kernels::bgemm(a_packed, b_packed, in_features, alpha_opt, bias_opt);
 
-        ctx->save_for_backward({input, weight, alpha});
+        // The CPU backward multiplies by the packed operands directly (32x smaller than FP32).
+        const bool cpu = !input.is_cuda();
+        ctx->save_for_backward(
+            {input, weight, alpha, cpu ? a_packed : torch::Tensor(), cpu ? b_packed : torch::Tensor()});
         ctx->saved_data["has_bias"] = has_bias;
         ctx->saved_data["weight_scale"] = weight_scale;
         ctx->saved_data["ste_type"] = ste_type_int;
@@ -130,7 +145,7 @@ public:
 
         if (!input.is_cuda()) {
             kernels::blinear_backward_cpu(
-                grad_output, input, weight, alpha, weight_scale, ste_type,
+                grad_output, input, saved[3], saved[4], weight_scale ? alpha : torch::Tensor(), ste_type,
                 need_gi, need_gw, grad_input, grad_weight);
         } else {
 #ifdef BITORCH_WITH_CUDA
@@ -193,6 +208,8 @@ public:
         bool weight_scale,
         int64_t ste_type_int) {
 
+        TORCH_CHECK(input.dim() == 4 && weight.dim() == 4 && input.size(1) == weight.size(1),
+                    "BiTorch binary_conv2d: expected [B, ", weight.size(1), ", H, W] input, got ", input.sizes());
         const int64_t C_out = weight.size(0);
         const int64_t kH = weight.size(2);
         const int64_t kW = weight.size(3);
@@ -327,7 +344,8 @@ public:
 } // anonymous namespace
 
 torch::Tensor sign_ste(const torch::Tensor& input, STEType ste_type) {
-    return SignSTEFn::apply(input, static_cast<int64_t>(ste_type));
+    auto guard = cuda_guard(input);
+    return SignSTEFn::apply(to_f32(input), static_cast<int64_t>(ste_type)).to(input.dtype());
 }
 
 torch::Tensor binary_linear(
@@ -337,9 +355,12 @@ torch::Tensor binary_linear(
     bool weight_scale,
     STEType ste_type) {
     const bool has_bias = bias.has_value() && bias->defined();
-    torch::Tensor bias_t = has_bias ? *bias : torch::empty({0}, input.options());
+    auto x = to_f32(input);
+    torch::Tensor bias_t = has_bias ? to_f32(*bias) : torch::empty({0}, x.options());
+    auto guard = cuda_guard(x);
     return BinaryLinearFn::apply(
-        input, weight, bias_t, has_bias, weight_scale, static_cast<int64_t>(ste_type));
+        x, to_f32(weight), bias_t, has_bias, weight_scale, static_cast<int64_t>(ste_type))
+        .to(input.dtype());
 }
 
 torch::Tensor binary_linear_packed(
@@ -361,11 +382,14 @@ torch::Tensor binary_conv2d(
     bool weight_scale,
     STEType ste_type) {
     const bool has_bias = bias.has_value() && bias->defined();
-    torch::Tensor bias_t = has_bias ? *bias : torch::empty({0}, input.options());
+    auto x = to_f32(input);
+    torch::Tensor bias_t = has_bias ? to_f32(*bias) : torch::empty({0}, x.options());
+    auto guard = cuda_guard(x);
     return BinaryConv2dFn::apply(
-        input, weight, bias_t, has_bias,
+        x, to_f32(weight), bias_t, has_bias,
         stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
-        weight_scale, static_cast<int64_t>(ste_type));
+        weight_scale, static_cast<int64_t>(ste_type))
+        .to(input.dtype());
 }
 
 torch::Tensor binary_conv2d_packed(

@@ -47,6 +47,7 @@ void BinaryLinearImpl::freeze() {
         weight_packed_ = kernels::pack_tensor(weight);
         cached_alpha_ = torch::Tensor();
     }
+    packed_from_ = LatentVersion::of(weight);
     frozen_ = true;
 }
 
@@ -65,7 +66,7 @@ void BinaryLinearImpl::train(bool on) {
 
 torch::Tensor BinaryLinearImpl::forward(const torch::Tensor& input) {
     if (!is_training() && !torch::GradMode::is_enabled()) {
-        if (!frozen_ || weight_packed_.device() != input.device()) {
+        if (!frozen_ || !packed_from_.matches(weight)) {
             freeze();
         }
         c10::optional<torch::Tensor> alpha_opt =
@@ -127,6 +128,7 @@ void BinaryConv2dImpl::freeze() {
         weight_packed_ = kernels::pack_tensor(w_nhwc);
         cached_alpha_ = torch::Tensor();
     }
+    packed_from_ = LatentVersion::of(weight);
     frozen_ = true;
 }
 
@@ -145,7 +147,7 @@ void BinaryConv2dImpl::train(bool on) {
 
 torch::Tensor BinaryConv2dImpl::forward(const torch::Tensor& input) {
     if (!is_training() && !torch::GradMode::is_enabled()) {
-        if (!frozen_ || weight_packed_.device() != input.device()) {
+        if (!frozen_ || !packed_from_.matches(weight)) {
             freeze();
         }
         c10::optional<torch::Tensor> alpha_opt =
@@ -194,9 +196,11 @@ void RPReLUImpl::reset() {
 }
 
 torch::Tensor RPReLUImpl::forward(const torch::Tensor& input) {
-    auto shifted = input + move1;
-    auto out = torch::prelu(shifted, slope);
-    return out + move2;
+    // Broadcast the [1, C, 1, 1] shifts over [B, C] inputs too.
+    const bool flat = input.dim() == 2;
+    auto m1 = flat ? move1.view({1, channels}) : move1;
+    auto m2 = flat ? move2.view({1, channels}) : move2;
+    return torch::prelu(input + m1, slope) + m2;
 }
 
 // ============================================================================
@@ -283,6 +287,7 @@ void BayesBinaryLinearImpl::reset() {
 void BayesBinaryLinearImpl::freeze() {
     torch::NoGradGuard ng;
     weight_packed_ = kernels::pack_tensor(lam);
+    packed_from_ = LatentVersion::of(lam);
     frozen_ = true;
 }
 
@@ -299,7 +304,7 @@ void BayesBinaryLinearImpl::train(bool on) {
 torch::Tensor BayesBinaryLinearImpl::forward(const torch::Tensor& input) {
     // Fast packed MAP inference path (32x smaller weights, custom AVX2/CUDA kernel!)
     if (!is_training() && !torch::GradMode::is_enabled() && mode == "map") {
-        if (!frozen_ || weight_packed_.device() != input.device()) {
+        if (!frozen_ || !packed_from_.matches(lam)) {
             freeze();
         }
         c10::optional<torch::Tensor> bias_opt =
@@ -316,8 +321,9 @@ torch::Tensor BayesBinaryLinearImpl::forward(const torch::Tensor& input) {
     if (options.lrt() && is_training() && mode == "sample" && noise > 0.0) {
         auto mu = torch::tanh(lam).detach() + (lam - lam.detach());
         auto a = alpha.unsqueeze(1);
-        auto mean = torch::linear(input, mu * a, bias);
-        auto var = torch::linear(input * input, (1.0f - mu * mu) * (a * a));
+        auto x = options.binary_activations() ? functional::sign_ste(input) : input;
+        auto mean = torch::linear(x, mu * a, bias);
+        auto var = torch::linear(x * x, (1.0f - mu * mu) * (a * a));
         auto std = var.clamp_min(1e-8f).sqrt();
         return mean + static_cast<float>(noise) * std * torch::randn_like(mean);
     }

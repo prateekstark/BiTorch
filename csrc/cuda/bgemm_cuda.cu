@@ -67,21 +67,23 @@ __global__ void bgemm_tiled_kernel(
         const int row_base = ty * TM;
         const int col_base = tx * TN;
 
-        #pragma unroll
-        for (int k = 0; k < BK; ++k) {
-            uint32_t a_reg[TM];
-            uint32_t b_reg[TN];
+        if (block_m + row_base < M) {  // small batches leave most row groups empty
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) {
+                uint32_t a_reg[TM];
+                uint32_t b_reg[TN];
 
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) a_reg[i] = As[row_base + i][k];
-            #pragma unroll
-            for (int j = 0; j < TN; ++j) b_reg[j] = Bs[col_base + j][k];
-
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) {
                 #pragma unroll
-                for (int j = 0; j < TN; ++j) {
-                    acc[i][j] += __popc(a_reg[i] ^ b_reg[j]);
+                for (int i = 0; i < TM; ++i) a_reg[i] = As[row_base + i][k];
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) b_reg[j] = Bs[col_base + j][k];
+
+                #pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        acc[i][j] += __popc(a_reg[i] ^ b_reg[j]);
+                    }
                 }
             }
         }

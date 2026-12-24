@@ -89,19 +89,21 @@ out = lm.generate(prompt, max_new_tokens=64, temperature=0.0)
 
 ### 3. 1-Bit Hugging Face CLI (`convert`, `distill`, `generate`, `serve`)
 
-Convert any Llama / SmolLM / Qwen2 / Mistral checkpoint directly from Hugging Face Hub into a single portable `.bitorch` 1-bit file, recover accuracy via LoRA / `BayesBiNN2` / zero-autograd `BiLOZO`, and serve it with an OpenAI-compatible HTTP API:
+Convert any Llama / SmolLM / Qwen2 / Mistral checkpoint directly from Hugging Face Hub into a single portable `.bitorch` 1-bit file, fine-tune it via LoRA / `BayesBiNN2` / zero-autograd `BiLOZO`, and serve it with an OpenAI-compatible HTTP API:
 
 ```bash
 # Stream-pack HuggingFaceTB/SmolLM2-135M-Instruct (270 MB FP16 -> 69 MB .bitorch, 13.2 MB 1-bit linear)
 bitorch convert HuggingFaceTB/SmolLM2-135M-Instruct -o smollm2-1bit.bitorch --mode w1a8
 
-# Recover 1-bit accuracy on your calibration text (LoRA, BayesBiNN2, or zero-autograd BiLOZO)
-bitorch distill HuggingFaceTB/SmolLM2-135M-Instruct --data corpus.txt -o smollm2-distilled.bitorch --method lora --steps 200
+# Conversion alone does not keep the model usable: fine-tune on your own text (LoRA, BayesBiNN2, or zero-autograd BiLOZO)
+bitorch distill HuggingFaceTB/SmolLM2-135M-Instruct --data corpus.txt -o smollm2-distilled.bitorch --method lora --steps 200 --eval-every 50
 
 # Run local CPU/CUDA generation (24.4 tok/s on i7-8550U AVX2) or serve an OpenAI-compatible API
 bitorch generate smollm2-distilled.bitorch --prompt "Once upon a time" --max-tokens 64
 bitorch serve smollm2-distilled.bitorch --port 8000
 ```
+
+200 steps only show that training works; they do not recover the original quality. On SmolLM2-135M (`w1a8`, LoRA rank 8, trained on Python documentation text), held-out loss fell from 17.4 to 6.3 and the generated text was still incoherent. Expect to need far more steps, and check held-out loss with `--eval-every`.
 
 ### 4. Binary-LoRA (Fine-Tune Large Models on 4 GB VRAM)
 
@@ -232,7 +234,7 @@ pip install --no-build-isolation --no-deps -e .
 > **Conda + CUDA note**: If `nvcc` is inside a conda env or your system GCC is newer than what `nvcc` supports, pass:
 > `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<gcc-14>`
 
-### Run Tests (108 C++ + 384 Python)
+### Run Tests (108 C++ + 397 Python)
 
 ```bash
 ./build/test_bitorch_cpp

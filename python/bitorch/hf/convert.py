@@ -131,9 +131,11 @@ def distill_1bit(
         kd_temperature: Softmax temperature for KL distillation.
         kd_alpha: Weight on KL distillation loss (1 - kd_alpha on CE loss).
         log_every: Print train progress every N steps.
-        eval_every: Evaluate val loss, save best checkpoint, and generate sample every N steps.
+        eval_every: Evaluate val loss, save best checkpoint, and generate sample every N steps
+            and after the last step.
         val_token_ids: Optional 1D int64 validation tokens (uses held-out slice if provided).
-        save_best_path: If set, atomically saves student via save_bitorch() on each new best val loss.
+        save_best_path: If set (with eval_every > 0), atomically saves student via save_bitorch() before
+            training and on each new best val loss.
         sample_prompt: Optional prompt string to generate a sample after each eval.
         sample_tokens: Number of tokens to generate per sample.
     """
@@ -282,6 +284,9 @@ def distill_1bit(
 
     if eval_every > 0:
         best_val = _eval_val()
+        # Without this, a run that never beats the baseline leaves an older file in place.
+        if save_best_path is not None and hasattr(student, "save_bitorch"):
+            _save_atomic(save_best_path)
         _emit(f"[Eval    0] val_loss={best_val:.4f} | val_ppl={math.exp(min(best_val, 20.0)):.2f} (baseline)")
 
     try:
@@ -331,7 +336,7 @@ def distill_1bit(
                 step_lbl = f"{step:4d}/{steps}" if steps > 0 else f"{step:5d}"
                 _emit(f"[Distill {step_lbl}] loss={avg:.4f} | ppl={math.exp(min(avg, 20.0)):.2f} | lr={lr_now:.2e}")
 
-            if eval_every > 0 and (step % eval_every == 0):
+            if eval_every > 0 and (step % eval_every == 0 or step == steps):
                 val_loss = _eval_val()
                 val_ppl = math.exp(min(val_loss, 20.0))
                 tag = ""

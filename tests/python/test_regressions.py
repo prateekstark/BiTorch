@@ -1,6 +1,10 @@
 """Regression tests: silent wrong results, stale caches, and unchecked kernel arguments."""
 
 import copy
+import json
+import threading
+import urllib.error
+import urllib.request
 
 import pytest
 import torch
@@ -14,6 +18,7 @@ import bitorch.optim as boptim
 from bitorch.hf.convert import distill_1bit, quantize_model_1bit
 from bitorch.hf.llama import BitLlamaConfig, BitLlamaForCausalLM
 from bitorch.hf.packed_linear import PackedBitLinear
+from bitorch.hf.server import create_server
 
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -327,3 +332,70 @@ def test_packed_cache_with_inference_tensors_and_parametrization():
         want = BF.binary_linear(x, -layer.weight)
         nn.utils.parametrize.register_parametrization(layer, "weight", Negate())
         assert torch.allclose(layer(x), want, atol=1e-5)
+
+
+def test_distill_never_leaves_an_older_output_file(tmp_path):
+    torch.manual_seed(0)
+    model = BitLlamaForCausalLM(tiny_cfg(lora_rank=4))
+    ids = torch.arange(12)[None] % 7
+    with torch.no_grad():
+        baseline = model.eval()(ids)[0]
+    path = tmp_path / "out.bitorch"
+    path.write_bytes(b"older unrelated file")
+    data = torch.randint(0, 64, (2000,))
+    metrics = distill_1bit(model, data, steps=4, seq_len=16, lr=50.0, log_every=0,
+                           eval_every=2, save_best_path=str(path))
+    assert metrics["final_loss"] > metrics["initial_loss"]  # diverged, so the baseline is the best
+    with torch.no_grad():
+        saved = BitLlamaForCausalLM.from_bitorch(str(path)).eval()(ids)[0]
+    assert torch.allclose(saved, baseline, rtol=0.05, atol=0.05)
+
+
+def test_distill_evaluates_the_last_step(tmp_path):
+    torch.manual_seed(0)
+    model = BitLlamaForCausalLM(tiny_cfg(lora_rank=4))
+    path = str(tmp_path / "out.bitorch")
+    distill_1bit(model, torch.arange(600) % 7, steps=20, seq_len=16, lr=1e-2, log_every=0,
+                 eval_every=50, save_best_path=path)
+    saved = BitLlamaForCausalLM.from_bitorch(path)
+    assert saved.layers[0].mlp.up_proj.lora_B.abs().sum() > 0, "trained weights were discarded"
+
+
+@pytest.fixture
+def server_post():
+    tokenizers = pytest.importorskip("tokenizers")
+    vocab = {"<bos>": 0, "<eos>": 1, "hello": 2}
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="<bos>"))
+    model = BitLlamaForCausalLM(tiny_cfg(vocab_size=len(vocab), eos_token_id=1))
+    model.tokenizer_json = tok.to_str()
+    server = create_server(model, port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def post(path, body):
+        url = f"http://127.0.0.1:{server.server_address[1]}{path}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=body)) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read())
+
+    post.model = model
+    yield post
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[1]", b"\xff", b'{"max_tokens": "many"}',
+                                  b'{"max_tokens": Infinity}', b'{"temperature": null}',
+                                  b'{"messages": ["hi"]}'])
+def test_server_rejects_malformed_requests(server_post, body):
+    status, reply = server_post("/v1/chat/completions", body)
+    assert status == 400 and "Invalid request" in reply["error"]
+
+
+@pytest.mark.parametrize("path", ["/v1/completions", "/v1/chat/completions"])
+@pytest.mark.parametrize("last, reason", [(1, "stop"), (2, "length")])
+def test_server_finish_reason(server_post, path, last, reason):
+    server_post.model.generate = lambda ids, **kw: torch.cat([ids, torch.tensor([[2, last]])], dim=1)
+    status, reply = server_post(path, b'{"prompt": "hello", "messages": [], "max_tokens": 2}')
+    assert status == 200 and reply["choices"][0]["finish_reason"] == reason

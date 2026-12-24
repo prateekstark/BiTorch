@@ -90,6 +90,8 @@ def create_server(
 
             try:
                 req = self._read_json()
+                if not isinstance(req, dict):
+                    raise ValueError("Request body must be a JSON object")
                 max_tokens = int(req.get("max_tokens", 128))
                 temperature = float(req.get("temperature", 0.7))
                 top_p = float(req.get("top_p", 0.9))
@@ -99,7 +101,11 @@ def create_server(
                     prompt = _format_chat_prompt(messages)
                 else:
                     prompt = str(req.get("prompt", ""))
+            except (ValueError, TypeError, AttributeError, OverflowError) as exc:  # malformed JSON or field types
+                self._send_json(400, {"error": f"Invalid request: {exc}"})
+                return
 
+            try:
                 enc = tokenizer.encode(prompt)
                 prompt_ids = enc.ids if enc.ids else [model.config.bos_token_id]
                 inp = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -117,6 +123,8 @@ def create_server(
                 text = tokenizer.decode(gen_ids, skip_special_tokens=True)
                 tok_s = len(gen_ids) / max(dt, 1e-6)
                 now = int(time.time())
+                ended = bool(gen_ids) and gen_ids[-1] == model.config.eos_token_id
+                finish_reason = "stop" if ended else "length"
 
                 usage = {
                     "prompt_tokens": len(prompt_ids),
@@ -135,7 +143,7 @@ def create_server(
                             {
                                 "index": 0,
                                 "message": {"role": "assistant", "content": text},
-                                "finish_reason": "stop",
+                                "finish_reason": finish_reason,
                             }
                         ],
                         "usage": usage,
@@ -146,7 +154,7 @@ def create_server(
                         "object": "text_completion",
                         "created": now,
                         "model": model_name,
-                        "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
                         "usage": usage,
                     }
                 self._send_json(200, resp)

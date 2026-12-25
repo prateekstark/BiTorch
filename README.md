@@ -195,6 +195,19 @@ Best-of-N wall time of the same Python calls before and after the table-lookup C
 | `W1A8` `32×2048 → 2048` | CUDA | 1.30 ms | **0.44 ms** | **2.9×** |
 | `W1A32` `1×4096 → 4096` | CUDA | 2.38 ms | **0.91 ms** | **2.6×** |
 
+### INT8 Vocabulary Head
+
+The binary layers of a small language model are so cheap that the FP32 vocabulary projection takes a large share of each token. `generate()` therefore uses an INT8 copy of it by default. Best-of-N on SmolLM2-135M (`W1A8`, 49152-token vocabulary, 4 threads, other processes running):
+
+| Per token | Device | FP32 head | INT8 head | Speedup |
+|---|---|---:|---:|---:|
+| Vocabulary projection | CPU | 8.10 ms | **2.16 ms** | **3.7×** |
+| Whole decode step | CPU | 32.5 ms | **24.3 ms** | **1.3×** |
+| Vocabulary projection | CUDA | 14.45 ms | **2.29 ms** | **6.3×** |
+| Whole decode step | CUDA | 66.4 ms | **53.5 ms** | **1.2×** |
+
+With the original SmolLM2-135M weights, the INT8 head changes the loss from 2.7674 to 2.7693 and keeps the same top token at 97.4% of positions, so greedy output can differ. It needs one extra byte per head weight (28 MB here). Use `generate(..., int8_head=False)` for the FP32 head.
+
 ### RetNet 2.0 (`6L, d=512, H=8, Delta+Conv4`) & Memory Footprint
 
 | Workload | Baseline | BiTorch | Gain |
@@ -234,7 +247,7 @@ pip install --no-build-isolation --no-deps -e .
 > **Conda + CUDA note**: If `nvcc` is inside a conda env or your system GCC is newer than what `nvcc` supports, pass:
 > `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<gcc-14>`
 
-### Run Tests (108 C++ + 397 Python)
+### Run Tests (108 C++ + 423 Python)
 
 ```bash
 ./build/test_bitorch_cpp
@@ -259,8 +272,8 @@ python benchmarks/python/exp_novel_ff_algorithms.py
 
 ```text
 include/bitorch/   C++ public headers (BinaryTensor, kernels, functional, nn, optim)
-csrc/cpu/          AVX2 kernels (pack, bgemm, w1a8, w1a32, bconv2d, ste; shared panel layout in panel_avx2.h)
-csrc/cuda/         CUDA kernels (warp-ballot pack, tiled __popc bgemm, w1a8, w1a32, bconv2d, hebbian_ff)
+csrc/cpu/          AVX2 kernels (pack, bgemm, w1a8, w1a32, w8 head, bconv2d, ste; shared panel layout in panel_avx2.h)
+csrc/cuda/         CUDA kernels (warp-ballot pack, tiled __popc bgemm, w1a8, w1a32, w8 head, bconv2d, hebbian_ff)
 csrc/core/         LibTorch autograd functions, C++ nn modules, Bop & BayesBiNN2
 csrc/python/       Pybind11 extension (bitorch._C)
 python/bitorch/    PyTorch package (nn, optim, ff, functional, checkpoint, utils)

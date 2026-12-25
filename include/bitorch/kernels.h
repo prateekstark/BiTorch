@@ -89,6 +89,22 @@ void w1a8_gemm_cpu(
     int64_t N,
     int64_t K);
 
+/// Symmetric per-row INT8 quantization of W [N, K] into the padded layout of w8_gemm_cpu.
+void quantize_int8_cpu(const float* W, int8_t* W_q, float* scale, int64_t N, int64_t K);
+
+/// INT8-weight GEMM on CPU, for the vocabulary head of language models:
+///   C[m, n] = scale[n] * sum_k (A[m, k] * W[n, k])
+/// W: [N, ceil(K/16)*16] INT8 in [-127, 127], padded with zeros. Activations are quantized to
+/// (up to) 16 bits per row, so nearly all of the rounding error comes from the weights.
+void w8_gemm_cpu(
+    const float* A,
+    const int8_t* W,
+    const float* scale,
+    float* C,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
 /// High-performance Binary Conv2d forward on CPU using fused 1-bit im2col + BGEMM.
 /// Supports arbitrary NCHW inputs, stride, padding, dilation, pre-packed weights.
 /// input:    [B, C_in, H, W] (FP32)
@@ -216,6 +232,17 @@ void w1a8_gemm_cuda(
     int64_t N,
     int64_t K);
 
+/// INT8-weight GEMM on CUDA with FP32 activations: C[m, n] = scale[n] * sum_k (A[m, k] * W[n, k]).
+/// W: [ceil(N/32), ceil(K/4), 32] words; word [p, w, r] holds weights 4w..4w+3 of row 32p + r.
+void w8_gemm_cuda(
+    const float* A,
+    const uint32_t* W,
+    const float* scale,
+    float* C,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
 /// CUDA Binary Conv2d forward using fused bit-im2col + bgemm_cuda.
 void bconv2d_forward_cuda(
     const float* input,
@@ -289,6 +316,17 @@ torch::Tensor w1a8_linear_packed(
     int64_t in_features,
     const c10::optional<torch::Tensor>& alpha = c10::nullopt,
     const c10::optional<torch::Tensor>& bias = c10::nullopt);
+
+/// Quantize a CPU weight [N, K] of any floating dtype for int8_linear. Returns {weight_q, scale}.
+std::pair<torch::Tensor, torch::Tensor> quantize_int8(const torch::Tensor& weight);
+
+/// INT8-weight linear (inference only): input [..., in_features] -> [..., scale.numel()].
+/// weight_q is INT8 [N, ceil(K/16)*16] on CPU, INT32 [ceil(N/32), ceil(K/4), 32] on CUDA.
+torch::Tensor int8_linear(
+    const torch::Tensor& input,
+    const torch::Tensor& weight_q,
+    const torch::Tensor& scale,
+    int64_t in_features);
 
 /// Gradient of a packed linear layer w.r.t. its input: (grad_out * alpha) @ sign(W).
 /// grad_out: [..., N] FP32, weight_packed: [N, words(in_features)]. Returns [..., in_features].

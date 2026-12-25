@@ -7,9 +7,15 @@
 // with an in-register shuffle. All output rows in a panel advance together, so the inner
 // loops have no horizontal sums and their speed does not depend on K.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace bitorch {
 namespace kernels {
@@ -28,12 +34,50 @@ T* align32(T* p) {
     return reinterpret_cast<T*>((reinterpret_cast<uintptr_t>(p) + 31) & ~uintptr_t(31));
 }
 
+/// Symmetric per-row INT8 quantization: q = round(x * 127 / max|x|), ties to even as on CUDA.
+/// Returns the scale that maps q back to x.
+inline float quantize_row(const float* x, int8_t* q, int64_t K) {
+    float max_abs = 0.0f;
+    int64_t k = 0;
+#if defined(__AVX2__)
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 vmax = _mm256_setzero_ps();
+    for (; k + 8 <= K; k += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(x + k), abs_mask));
+    }
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, vmax);
+    for (float v : lanes) max_abs = std::max(max_abs, v);
+#endif
+    for (; k < K; ++k) max_abs = std::max(max_abs, std::fabs(x[k]));
+
+    const bool zero = !(max_abs > 1e-8f);
+    const float inv = zero ? 0.0f : 127.0f / max_abs;
+    k = 0;
+#if defined(__AVX2__)
+    const __m256 vinv = _mm256_set1_ps(inv);
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i lo = _mm256_set1_epi8(-127);
+    for (; k + 32 <= K; k += 32) {
+        const auto load = [&](int64_t o) {
+            return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + k + o), vinv));
+        };
+        const __m256i a = _mm256_packs_epi32(load(0), load(8));
+        const __m256i b = _mm256_packs_epi32(load(16), load(24));
+        const __m256i v = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + k), _mm256_max_epi8(v, lo));
+    }
+#endif
+    for (; k < K; ++k) {
+        q[k] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, std::nearbyintf(x[k] * inv))));
+    }
+    return zero ? 1.0f : max_abs / 127.0f;
+}
+
 } // namespace kernels
 } // namespace bitorch
 
 #if defined(__AVX2__)
-#include <immintrin.h>
-
 namespace bitorch {
 namespace kernels {
 namespace panel {

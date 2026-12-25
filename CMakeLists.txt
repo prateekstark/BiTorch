@@ -69,6 +69,7 @@ set(BITORCH_CPU_SOURCES
     csrc/cpu/bgemm_avx2.cpp
     csrc/cpu/w1a32_avx2.cpp
     csrc/cpu/w1a8_avx2.cpp
+    csrc/cpu/w8_avx2.cpp
     csrc/cpu/bconv2d_cpu.cpp
     csrc/cpu/ste_cpu.cpp
 )
@@ -86,6 +87,7 @@ set(BITORCH_CUDA_SOURCES
     csrc/cuda/bgemm_cuda.cu
     csrc/cuda/w1a32_cuda.cu
     csrc/cuda/w1a8_cuda.cu
+    csrc/cuda/w8_cuda.cu
     csrc/cuda/bconv2d_cuda.cu
     csrc/cuda/ste_cuda.cu
     csrc/cuda/hebbian_ff_cuda.cu

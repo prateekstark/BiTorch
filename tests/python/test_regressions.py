@@ -399,3 +399,32 @@ def test_server_finish_reason(server_post, path, last, reason):
     server_post.model.generate = lambda ids, **kw: torch.cat([ids, torch.tensor([[2, last]])], dim=1)
     status, reply = server_post(path, b'{"prompt": "hello", "messages": [], "max_tokens": 2}')
     assert status == 200 and reply["choices"][0]["finish_reason"] == reason
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("tied, vocab", [(True, 64), (False, 64), (True, 65536)])  # 65536: FP16 embeddings
+def test_int8_head_matches_fp32_head(device, tied, vocab):
+    torch.manual_seed(0)
+    model = BitLlamaForCausalLM(tiny_cfg(vocab_size=vocab, tie_word_embeddings=tied), device=device).eval()
+    ids = torch.randint(0, 64, (2, 5), device=device)
+    with torch.no_grad():
+        want = model(ids)[0]
+        got = model(ids, int8_head=True)[0]
+        assert got.shape == want.shape and (got - want).norm() < 0.01 * want.norm()
+
+        # The INT8 copy follows in-place updates and is not part of the checkpoint.
+        head = model.embed_tokens if tied else model.lm_head
+        head.weight.mul_(-2.0)
+        assert (model(ids, int8_head=True)[0] - model(ids)[0]).norm() < 0.01 * want.norm() * 2
+    assert not any("int8" in k for k in model.state_dict())
+    model.train()
+    assert model._int8_head is None
+
+
+def test_generate_can_use_the_fp32_head():
+    model = BitLlamaForCausalLM(tiny_cfg()).eval()
+    ids = torch.tensor([[1, 5]])
+    model.generate(ids, max_new_tokens=2, int8_head=False)
+    assert model._int8_head is None
+    model.generate(ids, max_new_tokens=2)
+    assert model._int8_head is not None

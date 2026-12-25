@@ -95,6 +95,19 @@ PYBIND11_MODULE(_C, m) {
           py::arg("bias") = c10::nullopt,
           "Fast BitNet W1A8 (1-bit packed weights x per-token INT8 activations) linear kernel");
 
+    m.def("quantize_int8",
+          &bitorch::kernels::quantize_int8,
+          py::arg("weight"),
+          "Per-row INT8 quantization of a CPU weight for int8_linear: returns (weight_q, scale)");
+
+    m.def("int8_linear",
+          &bitorch::kernels::int8_linear,
+          py::arg("input"),
+          py::arg("weight_q"),
+          py::arg("scale"),
+          py::arg("in_features"),
+          "INT8-weight linear kernel (inference only; weights from bitorch.functional.quantize_int8)");
+
     m.def("packed_linear_vjp",
           &bitorch::kernels::packed_linear_vjp,
           py::arg("grad_out"),

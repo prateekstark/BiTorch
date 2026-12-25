@@ -167,3 +167,48 @@ def test_kernels_inside_parallel_callers():
         for _ in range(5):
             for a, b in zip(pool.map(run, problems), want):
                 assert all(torch.allclose(u, v, atol=1e-4) for u, v in zip(a, b))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(1, 1, 1), (1, 33, 16), (2, 64, 17), (3, 257, 70), (1, 300, 576),
+                                   (5, 31, 1023), (2, 40, 1025), (1, 65, 5000)])
+def test_int8_linear(device, shape):
+    M, N, K = shape
+    torch.manual_seed(M * N + K)
+    x = torch.randn(M, K, device=device)
+    w = torch.randn(N, K, device=device)
+    q, scale = BF.quantize_int8(w)
+    # Exact INT8 weights, reconstructed independently of the packed layout.
+    w8 = (w / (w.abs().amax(1, keepdim=True) / 127)).round() * (w.abs().amax(1, keepdim=True) / 127)
+    assert (w8 - w).abs().max() <= w.abs().max() / 127 * 0.51
+    want = x.double() @ w8.double().T
+    bound = 2e-3 * x.norm() * w.norm(dim=1).max()
+    assert (BF.int8_linear(x, q, scale, K) - want).abs().max() <= bound
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_int8_linear_extremes(device):
+    K = 5000  # every product at its maximum: the 32-bit sums must not overflow
+    w = torch.ones(3, K, device=device)
+    w[1] = -1.0
+    w[2] = 0.0
+    out = BF.int8_linear(torch.full((1, K), 7.0, device=device), *BF.quantize_int8(w), K)
+    assert torch.allclose(out, torch.tensor([[7.0 * K, -7.0 * K, 0.0]], device=device), rtol=1e-3)
+    assert not BF.int8_linear(torch.zeros(2, K, device=device), *BF.quantize_int8(w), K).any()
+    bad = torch.ones(1, K, device=device)
+    bad[0, 7] = float("nan")
+    assert BF.int8_linear(bad, *BF.quantize_int8(w), K).isnan().all()
+
+
+def test_int8_linear_shapes_and_checks():
+    w = torch.randn(20, 24)
+    q, scale = BF.quantize_int8(w)
+    x = torch.randn(2, 3, 24)
+    out = BF.int8_linear(x, q, scale, 24)
+    assert out.shape == (2, 3, 20)
+    assert torch.equal(out[1], BF.int8_linear(x[1], q, scale, 24))
+    assert BF.int8_linear(x[:0], q, scale, 24).shape == (0, 3, 20)
+    for args in [(x[..., :23], q, scale, 24), (x[..., :23], q, scale, 23 + 24), (x, q, scale[:-1], 24),
+                 (x, q[:, :16], scale, 24), (x, q.int(), scale, 24)]:
+        with pytest.raises(RuntimeError):
+            BF.int8_linear(*args)

@@ -106,6 +106,40 @@ def w1a8_linear_packed(
     return _C.w1a8_linear_packed(input, weight_packed, in_features, alpha, bias)
 
 
+@torch.no_grad()
+def quantize_int8(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-row INT8 quantization of a [N, K] weight for `int8_linear`.
+
+    Returns (weight_q, scale). The layout of weight_q is specific to the weight's device.
+    """
+    if weight.dim() != 2:
+        raise ValueError(f"quantize_int8 expects a 2D weight, got {tuple(weight.shape)}")
+    weight = weight.detach()
+    if not weight.is_cuda:
+        return _C.quantize_int8(weight)
+    chunks, scales = [], []
+    for rows in weight.split(256):  # small chunks are faster and bound the FP32 scratch
+        w = rows.float()
+        scale = w.abs().amax(dim=1).clamp_min_(1e-30).div_(127.0)
+        q = (w / scale[:, None]).round_().clamp_(-127, 127).to(torch.int8)
+        q = torch.nn.functional.pad(q, (0, -q.size(1) % 4, 0, -q.size(0) % 32))
+        # Interleave 32 rows so that a warp reads contiguous memory.
+        q = q.view(torch.int32).view(-1, 32, q.size(1) // 4).transpose(1, 2)
+        chunks.append(q.contiguous())
+        scales.append(scale)
+    return torch.cat(chunks), torch.cat(scales)
+
+
+def int8_linear(
+    input: torch.Tensor,
+    weight_q: torch.Tensor,
+    scale: torch.Tensor,
+    in_features: int,
+) -> torch.Tensor:
+    """Inference-only linear with INT8 weights from `quantize_int8`."""
+    return _C.int8_linear(input, weight_q, scale, in_features)
+
+
 def packed_linear_vjp(
     grad_out: torch.Tensor,
     weight_packed: torch.Tensor,

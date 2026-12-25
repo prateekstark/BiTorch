@@ -3,6 +3,7 @@
 
 #include <c10/core/DeviceGuard.h>
 
+#include <algorithm>
 #include <numeric>
 #include <stdexcept>
 
@@ -287,6 +288,67 @@ torch::Tensor w1a8_linear_packed(
             }
             return out;
         });
+}
+
+std::pair<torch::Tensor, torch::Tensor> quantize_int8(const torch::Tensor& weight) {
+    TORCH_CHECK(weight.dim() == 2 && weight.device().is_cpu(), "quantize_int8: expected a 2D CPU weight");
+    const int64_t N = weight.size(0);
+    const int64_t K = weight.size(1);
+    auto w_q = torch::empty({N, (K + 15) / 16 * 16}, torch::kInt8);
+    auto scale = torch::empty({N}, torch::kFloat32);
+    // Convert FP16 weights block by block instead of making a full FP32 copy.
+    const int64_t block = weight.dtype() == torch::kFloat32 ? std::max<int64_t>(N, 1) : 4096;
+    for (int64_t n = 0; n < N; n += block) {
+        const int64_t rows = std::min(block, N - n);
+        auto w = as_float32(weight.narrow(0, n, rows), "quantize_int8");
+        quantize_int8_cpu(
+            w.data_ptr<float>(), w_q.data_ptr<int8_t>() + n * w_q.size(1),
+            scale.data_ptr<float>() + n, rows, K);
+    }
+    return {w_q, scale};
+}
+
+torch::Tensor int8_linear(
+    const torch::Tensor& input,
+    const torch::Tensor& weight_q,
+    const torch::Tensor& scale,
+    int64_t in_features) {
+    const int64_t K = in_features;
+    TORCH_CHECK(K > 0 && K <= 65536, "int8_linear: in_features must be in [1, 65536], got ", K);
+    TORCH_CHECK(input.dim() >= 1 && input.size(-1) == K,
+                "int8_linear: input has ", input.dim() ? input.size(-1) : 0, " features, expected ", K);
+    TORCH_CHECK(input.device() == weight_q.device() && input.device() == scale.device(),
+                "int8_linear: input, weight_q and scale must be on the same device");
+    TORCH_CHECK(scale.dim() == 1, "int8_linear: scale must be 1D");
+    const int64_t N = scale.numel();
+    const bool cuda = input.is_cuda();
+    const std::vector<int64_t> want = cuda
+        ? std::vector<int64_t>{(N + 31) / 32, (K + 3) / 4, 32}
+        : std::vector<int64_t>{N, (K + 15) / 16 * 16};
+    TORCH_CHECK(weight_q.dtype() == (cuda ? torch::kInt32 : torch::kInt8) && weight_q.sizes() == want,
+                "int8_linear: weight_q does not have the layout made by quantize_int8() on ", input.device());
+
+    auto x = as_float32(input, "int8_linear").reshape({-1, K});
+    auto w = weight_q.contiguous();
+    auto s = as_float32(scale, "int8_linear");
+    auto guard = cuda_guard(x);
+    const int64_t M = x.size(0);
+    auto out = torch::empty({M, N}, x.options());
+    if (cuda) {
+#ifdef BITORCH_WITH_CUDA
+        w8_gemm_cuda(
+            x.data_ptr<float>(), reinterpret_cast<const uint32_t*>(w.data_ptr<int32_t>()),
+            s.data_ptr<float>(), out.data_ptr<float>(), M, N, K);
+#else
+        TORCH_CHECK(false, "BiTorch compiled without CUDA");
+#endif
+    } else {
+        w8_gemm_cpu(
+            x.data_ptr<float>(), w.data_ptr<int8_t>(), s.data_ptr<float>(), out.data_ptr<float>(), M, N, K);
+    }
+    auto shape = input.sizes().vec();
+    shape.back() = N;
+    return out.reshape(shape);
 }
 
 torch::Tensor packed_linear_vjp(

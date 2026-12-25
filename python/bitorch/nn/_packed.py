@@ -30,6 +30,14 @@ def symmetric_padding(padding, kernel_size, stride, dilation) -> Optional[Tuple[
     return (totals[0] // 2, totals[1] // 2)
 
 
+def tensor_version(t: torch.Tensor) -> tuple:
+    """Key that changes when `t` is modified in place or replaced (but not through `.data`)."""
+    try:
+        return (t.data_ptr(), t._version)
+    except RuntimeError:  # inference tensors have no version counter
+        return (t.data_ptr(), -1)
+
+
 class PackedWeightMixin:
     """Caches the 1-bit packed form of a latent weight for `eval()` + `no_grad()` inference.
 
@@ -52,10 +60,7 @@ class PackedWeightMixin:
         p = self._parameters.get(self._latent_name)
         if p is None:
             p = getattr(self, self._latent_name)
-        try:
-            return (p.data_ptr(), p._version)
-        except RuntimeError:  # inference tensors have no version counter
-            return (p.data_ptr(), -1)
+        return tensor_version(p)
 
     @torch.no_grad()
     def freeze(self):

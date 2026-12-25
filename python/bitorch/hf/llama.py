@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .. import functional as BF
+from ..nn._packed import tensor_version
 from ..nn.bayes import BayesBinaryLinear
 from ..nn.lora import BinaryLoRALinear
 from .packed_linear import PackedBitLinear
@@ -267,16 +268,44 @@ class BitLlamaForCausalLM(nn.Module):
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False, dtype=embed_dtype)
         self.tokenizer_json: Optional[str] = None
         self.gradient_checkpointing: bool = False
+        self._drop_int8_head()
         if device is not None:
             self.to(device)
+
+    def _drop_int8_head(self) -> None:
+        self._int8_head: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._int8_head_from: Optional[tuple] = None
+
+    def _int8_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Vocabulary projection with an INT8 copy of the head, rebuilt when the head changes."""
+        weight = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
+        version = tensor_version(weight)
+        if self._int8_head is None or self._int8_head_from != version:
+            self._int8_head = BF.quantize_int8(weight)
+            self._int8_head_from = version
+        return BF.int8_linear(x, *self._int8_head, weight.size(1))
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._drop_int8_head()
+        return super().train(mode)
+
+    def _apply(self, fn, *args, **kwargs):
+        self._drop_int8_head()
+        return super()._apply(fn, *args, **kwargs)
 
     def forward(
         self,
         input_ids: torch.Tensor,
         kv_caches: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         last_logits_only: bool = False,
+        int8_head: bool = False,
     ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
-        """Returns (logits [B, T, V] or [B, 1, V] with `last_logits_only`, new KV caches)."""
+        """Returns (logits [B, T, V] or [B, 1, V] with `last_logits_only`, new KV caches).
+
+        `int8_head` computes the logits with an INT8 copy of the vocabulary projection:
+        faster and slightly approximate, without gradients.
+        """
         _, T = input_ids.shape
         offset = kv_caches[0][0].shape[2] if (kv_caches is not None and len(kv_caches) > 0) else 0
         x = self.embed_tokens(input_ids).float()
@@ -298,10 +327,12 @@ class BitLlamaForCausalLM(nn.Module):
                 x, c_i = layer(x, cos, sin, cache_i)
                 new_caches.append(c_i)
 
-        if last_logits_only:  # the FP32 vocabulary projection is the costliest layer
+        if last_logits_only:  # the vocabulary projection is the costliest layer
             x = x[:, -1:]
         x = self.norm(x)
-        if self.lm_head is None:
+        if int8_head:
+            logits = self._int8_logits(x)
+        elif self.lm_head is None:
             w = self.embed_tokens.weight
             logits = F.linear(x.to(w.dtype), w).float()
         else:
@@ -318,13 +349,20 @@ class BitLlamaForCausalLM(nn.Module):
         top_k: int = 40,
         repetition_penalty: float = 1.1,
         eos_token_id: Optional[int] = None,
+        int8_head: bool = True,
     ) -> torch.Tensor:
-        """Autoregressive generation with KV caching."""
+        """Autoregressive generation with KV caching.
+
+        `int8_head` uses an INT8 copy of the vocabulary projection (built on first use, one extra
+        byte per weight). Set it to False for logits identical to `forward()`.
+        """
         self.eval()
         if eos_token_id is None:
             eos_token_id = self.config.eos_token_id
         generated = input_ids
-        logits, kv_caches = self.forward(generated, kv_caches=None, last_logits_only=True)
+        logits, kv_caches = self.forward(
+            generated, kv_caches=None, last_logits_only=True, int8_head=int8_head
+        )
 
         for step in range(max_new_tokens):
             next_logits = logits[:, -1, :].float()
@@ -359,7 +397,7 @@ class BitLlamaForCausalLM(nn.Module):
                 generated.size(0) == 1 and int(next_tok.item()) == eos_token_id
             ):
                 break
-            logits, kv_caches = self.forward(next_tok, kv_caches=kv_caches)
+            logits, kv_caches = self.forward(next_tok, kv_caches=kv_caches, int8_head=int8_head)
 
         return generated
 

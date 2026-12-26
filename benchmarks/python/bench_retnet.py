@@ -6,34 +6,15 @@ Measures:
   3. Plain RetNet (memory="none") vs Delta-Rule RetNet 2.0 (memory="delta", short_conv=4)
 """
 
-import time
 import torch
 
 import bitorch
 import bitorch.nn as bnn
-
-
-def sync(device: str):
-    if device == "cuda":
-        torch.cuda.synchronize()
-
-
-def bench_ms(fn, device: str, warmup: int = 5, iters: int = 20) -> float:
-    for _ in range(warmup):
-        fn()
-    sync(device)
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        fn()
-    sync(device)
-    return (time.perf_counter() - t0) * 1000.0 / iters
+from _timing import best_ms
 
 
 def benchmark_retnet_block(device: str):
-    is_cuda = device == "cuda"
-    dev_label = "CUDA GPU" if is_cuda else "CPU (AVX2+POPCNT+OpenMP)"
-    warmup = 8 if is_cuda else 4
-    iters = 20 if is_cuda else 12
+    dev_label = "CUDA GPU" if device == "cuda" else "CPU (AVX2+POPCNT+OpenMP)"
 
     print(f"\n{'='*98}")
     print(f" RetNet 2.0 Block INFERENCE (d_model=512, n_heads=8, v_factor=2, ffn=2x) — {dev_label}")
@@ -62,10 +43,13 @@ def benchmark_retnet_block(device: str):
         m_w1a1 = bitorch.freeze_model(make_blk("bitorch", True))
 
         with torch.no_grad():
-            t_fp32 = bench_ms(lambda: m_fp32(x, None, 0, mode, 64, False), device, warmup, iters)
-            t_ste = bench_ms(lambda: m_pt_ste(x, None, 0, mode, 64, False), device, warmup, iters)
-            t_w1a32 = bench_ms(lambda: m_w1a32(x, None, 0, mode, 64, False), device, warmup, iters)
-            t_w1a1 = bench_ms(lambda: m_w1a1(x, None, 0, mode, 64, False), device, warmup, iters)
+            best = best_ms({
+                "fp32": lambda: m_fp32(x, None, 0, mode, 64, False),
+                "ste": lambda: m_pt_ste(x, None, 0, mode, 64, False),
+                "w1a32": lambda: m_w1a32(x, None, 0, mode, 64, False),
+                "w1a1": lambda: m_w1a1(x, None, 0, mode, 64, False),
+            }, device)
+        t_fp32, t_ste, t_w1a32, t_w1a1 = (best[k] for k in ("fp32", "ste", "w1a32", "w1a1"))
 
         print(
             f"{label:<30}"
@@ -87,7 +71,7 @@ def benchmark_retnet_lm_generate(device: str):
     print("-" * 90)
 
     prompt = torch.randint(0, 4096, (1, 16), device=device)
-    base_ms = None
+    models, gens = {}, {}
     for name, ltype, bin_act in [
         ("PyTorch FP32 RetNet 2.0",     "fp32",    False),
         ("BiTorch W1A32 (BayesBiNN2)",  "bayes",   False),
@@ -100,12 +84,15 @@ def benchmark_retnet_lm_generate(device: str):
         )
         m = bnn.BinaryRetNetLM(cfg).to(device)
         bitorch.freeze_model(m)
-        mem = bitorch.model_memory_stats(m)
+        models[name] = m
+        gens[name] = lambda m=m: m.generate(prompt, max_new_tokens=32, temperature=0.0)
 
-        with torch.no_grad():
-            ms = bench_ms(lambda: m.generate(prompt, max_new_tokens=32, temperature=0.0), device, warmup=2, iters=5)
-        if base_ms is None:
-            base_ms = ms
+    with torch.no_grad():
+        best = best_ms(gens, device)
+    base_ms = best["PyTorch FP32 RetNet 2.0"]
+    for name, m in models.items():
+        ms = best[name]
+        mem = bitorch.model_memory_stats(m)
         tps = 32.0 / (ms / 1000.0)
         print(
             f"{name:<28}"

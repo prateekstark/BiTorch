@@ -22,7 +22,7 @@ from .utils import (
     model_memory_stats,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 def backend_info() -> dict:

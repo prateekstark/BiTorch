@@ -251,6 +251,31 @@ torch::Tensor w1a32_linear_packed(
         });
 }
 
+#ifdef BITORCH_WITH_CUDA
+namespace {
+// Single combined 4-byte-aligned scratch allocation on the active CUDA stream:
+// [planes: M * 8 * K_words uint32][q_sums: M int32][scales: M float].
+// Uses 1 PyTorch caching-allocator lookup instead of 3, is 100% multi-stream safe,
+// retains zero VRAM after return, and avoids static-destruction-order issues on exit.
+struct W1A8Scratch {
+    torch::Tensor storage;
+    uint32_t* planes = nullptr;
+    int32_t* q_sums = nullptr;
+    float* scales = nullptr;
+
+    W1A8Scratch(int64_t M, int64_t K_words, const torch::Tensor& w) {
+        const int64_t n_planes = M * 8 * K_words;
+        const int64_t total_i32 = n_planes + 2 * M;
+        storage = torch::empty({total_i32}, w.options());
+        int32_t* base = storage.data_ptr<int32_t>();
+        planes = reinterpret_cast<uint32_t*>(base);
+        q_sums = base + n_planes;
+        scales = reinterpret_cast<float*>(base + n_planes + M);
+    }
+};
+} // anonymous namespace
+#endif
+
 torch::Tensor w1a8_linear_packed(
     const torch::Tensor& input,
     const torch::Tensor& weight_packed,
@@ -265,14 +290,10 @@ torch::Tensor w1a8_linear_packed(
             auto out = torch::empty({M, N}, x.options());
             if (x.is_cuda()) {
 #ifdef BITORCH_WITH_CUDA
-                auto planes = torch::empty({M, 8, w.size(1)}, w.options());
-                auto q_sums = torch::empty({M}, w.options());
-                auto s_scratch = torch::empty({M}, x.options());
+                W1A8Scratch sc(M, w.size(1), w);
                 w1a8_gemm_cuda(
                     x.data_ptr<float>(),
-                    reinterpret_cast<uint32_t*>(planes.data_ptr<int32_t>()),
-                    q_sums.data_ptr<int32_t>(),
-                    s_scratch.data_ptr<float>(),
+                    sc.planes, sc.q_sums, sc.scales,
                     reinterpret_cast<const uint32_t*>(w.data_ptr<int32_t>()),
                     out.data_ptr<float>(),
                     data_or_null(al), data_or_null(bi), M, N, in_features);
@@ -285,6 +306,90 @@ torch::Tensor w1a8_linear_packed(
                     reinterpret_cast<const uint64_t*>(w.data_ptr<int64_t>()),
                     out.data_ptr<float>(),
                     data_or_null(al), data_or_null(bi), M, N, in_features);
+            }
+            return out;
+        });
+}
+
+torch::Tensor w158a8_linear_packed(
+    const torch::Tensor& input,
+    const torch::Tensor& pos_packed,
+    const torch::Tensor& neg_packed,
+    int64_t in_features,
+    const c10::optional<torch::Tensor>& alpha,
+    const c10::optional<torch::Tensor>& bias) {
+    TORCH_CHECK(pos_packed.device() == neg_packed.device() && pos_packed.sizes() == neg_packed.sizes(),
+                "w158a8_linear_packed: pos_packed and neg_packed must match in device and shape");
+    auto w_neg = checked_packed(neg_packed, in_features, "w158a8_linear_packed");
+    return linear_packed(
+        "w158a8_linear_packed", input, pos_packed, in_features, alpha, bias,
+        [&](const torch::Tensor& x, const torch::Tensor& w_pos, const torch::Tensor& al, const torch::Tensor& bi) {
+            const int64_t M = x.size(0);
+            const int64_t N = w_pos.size(0);
+            auto out = torch::empty({M, N}, x.options());
+            if (x.is_cuda()) {
+#ifdef BITORCH_WITH_CUDA
+                W1A8Scratch sc(M, w_pos.size(1), w_pos);
+                w158a8_gemm_cuda(
+                    x.data_ptr<float>(),
+                    sc.planes, sc.q_sums, sc.scales,
+                    reinterpret_cast<const uint32_t*>(w_pos.data_ptr<int32_t>()),
+                    reinterpret_cast<const uint32_t*>(w_neg.data_ptr<int32_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al), data_or_null(bi), M, N, in_features);
+#else
+                TORCH_CHECK(false, "BiTorch compiled without CUDA");
+#endif
+            } else {
+                w158a8_gemm_cpu(
+                    x.data_ptr<float>(),
+                    reinterpret_cast<const uint64_t*>(w_pos.data_ptr<int64_t>()),
+                    reinterpret_cast<const uint64_t*>(w_neg.data_ptr<int64_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al), data_or_null(bi), M, N, in_features);
+            }
+            return out;
+        });
+}
+
+torch::Tensor w1x2a8_linear_packed(
+    const torch::Tensor& input,
+    const torch::Tensor& w1_packed,
+    const torch::Tensor& w2_packed,
+    int64_t in_features,
+    const torch::Tensor& alpha1,
+    const torch::Tensor& alpha2,
+    const c10::optional<torch::Tensor>& bias) {
+    TORCH_CHECK(w1_packed.device() == w2_packed.device() && w1_packed.sizes() == w2_packed.sizes(),
+                "w1x2a8_linear_packed: w1_packed and w2_packed must match in device and shape");
+    auto w2 = checked_packed(w2_packed, in_features, "w1x2a8_linear_packed");
+    auto al2 = checked_channel_vec(c10::optional<torch::Tensor>(alpha2), w2.size(0), w2, "alpha2");
+    return linear_packed(
+        "w1x2a8_linear_packed", input, w1_packed, in_features, c10::optional<torch::Tensor>(alpha1), bias,
+        [&](const torch::Tensor& x, const torch::Tensor& w1, const torch::Tensor& al1, const torch::Tensor& bi) {
+            const int64_t M = x.size(0);
+            const int64_t N = w1.size(0);
+            auto out = torch::empty({M, N}, x.options());
+            if (x.is_cuda()) {
+#ifdef BITORCH_WITH_CUDA
+                W1A8Scratch sc(M, w1.size(1), w1);
+                w1x2a8_gemm_cuda(
+                    x.data_ptr<float>(),
+                    sc.planes, sc.q_sums, sc.scales,
+                    reinterpret_cast<const uint32_t*>(w1.data_ptr<int32_t>()),
+                    reinterpret_cast<const uint32_t*>(w2.data_ptr<int32_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al1), data_or_null(al2), data_or_null(bi), M, N, in_features);
+#else
+                TORCH_CHECK(false, "BiTorch compiled without CUDA");
+#endif
+            } else {
+                w1x2a8_gemm_cpu(
+                    x.data_ptr<float>(),
+                    reinterpret_cast<const uint64_t*>(w1.data_ptr<int64_t>()),
+                    reinterpret_cast<const uint64_t*>(w2.data_ptr<int64_t>()),
+                    out.data_ptr<float>(),
+                    data_or_null(al1), data_or_null(al2), data_or_null(bi), M, N, in_features);
             }
             return out;
         });

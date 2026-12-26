@@ -10,29 +10,13 @@ Saves structured JSON results for plotting & reporting.
 
 import json
 import os
-import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 import bitorch
 import bitorch.nn as bnn
-
-
-def sync(device: str):
-    if device == "cuda":
-        torch.cuda.synchronize()
-
-
-def bench_ms(fn, device: str, warmup: int = 5, iters: int = 20) -> float:
-    for _ in range(warmup):
-        fn()
-    sync(device)
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        fn()
-    sync(device)
-    return (time.perf_counter() - t0) * 1000.0 / iters
+from _timing import best_ms
 
 
 class PyTorchBNNLinear(nn.Module):
@@ -88,10 +72,7 @@ def print_table(title: str, rows):
 
 
 def run_device_benchmarks(device: str):
-    is_cuda = device == "cuda"
-    warmup = 10 if is_cuda else 5
-    iters = 30 if is_cuda else 20
-    dev_label = "CUDA GPU" if is_cuda else "CPU (AVX2+POPCNT+OpenMP)"
+    dev_label = "CUDA GPU" if device == "cuda" else "CPU (AVX2+POPCNT+OpenMP)"
     results = {}
 
     # 1. Linear Inference
@@ -103,9 +84,12 @@ def run_device_benchmarks(device: str):
         m_bt = bnn.BinaryLinear(K, N).to(device).eval().freeze()
 
         with torch.no_grad():
-            t_fp32 = bench_ms(lambda: m_fp32(x), device, warmup, iters)
-            t_bnn = bench_ms(lambda: m_bnn(x), device, warmup, iters)
-            t_bt = bench_ms(lambda: m_bt(x), device, warmup, iters)
+            best = best_ms({
+                "fp32": lambda: m_fp32(x),
+                "bnn": lambda: m_bnn(x),
+                "bt": lambda: m_bt(x),
+            }, device)
+            t_fp32, t_bnn, t_bt = best["fp32"], best["bnn"], best["bt"]
 
         lin_inf_rows.append({
             "name": f"Linear({M}x{K}->{N})",
@@ -130,9 +114,12 @@ def run_device_benchmarks(device: str):
             mod.zero_grad(set_to_none=True)
             mod(x).sum().backward()
 
-        t_fp32 = bench_ms(lambda: step(m_fp32), device, 3, 10)
-        t_bnn = bench_ms(lambda: step(m_bnn), device, 3, 10)
-        t_bt = bench_ms(lambda: step(m_bt), device, 3, 10)
+        best = best_ms({
+            "fp32": lambda: step(m_fp32),
+            "bnn": lambda: step(m_bnn),
+            "bt": lambda: step(m_bt),
+        }, device)
+        t_fp32, t_bnn, t_bt = best["fp32"], best["bnn"], best["bt"]
 
         lin_tr_rows.append({
             "name": f"Train({M}x{K}->{N})",
@@ -161,9 +148,12 @@ def run_device_benchmarks(device: str):
         m_bt = bnn.BinaryConv2d(Cin, Cout, k, stride=s, padding=p).to(device).eval().freeze()
 
         with torch.no_grad():
-            t_fp32 = bench_ms(lambda: m_fp32(x), device, 3, 10)
-            t_bnn = bench_ms(lambda: m_bnn(x), device, 3, 10)
-            t_bt = bench_ms(lambda: m_bt(x), device, 3, 10)
+            best = best_ms({
+                "fp32": lambda: m_fp32(x),
+                "bnn": lambda: m_bnn(x),
+                "bt": lambda: m_bt(x),
+            }, device)
+            t_fp32, t_bnn, t_bt = best["fp32"], best["bnn"], best["bt"]
 
         conv_inf_rows.append({
             "name": label,
@@ -205,9 +195,12 @@ def run_device_benchmarks(device: str):
     # Inference
     fp32_mlp.eval(); pt_bnn_mlp.eval(); bitorch.freeze_model(bt_mlp)
     with torch.no_grad():
-        t_fp32 = bench_ms(lambda: fp32_mlp(x_mlp), device, 5, 15)
-        t_bnn = bench_ms(lambda: pt_bnn_mlp(x_mlp), device, 5, 15)
-        t_bt = bench_ms(lambda: bt_mlp(x_mlp), device, 5, 15)
+        best = best_ms({
+            "fp32": lambda: fp32_mlp(x_mlp),
+            "bnn": lambda: pt_bnn_mlp(x_mlp),
+            "bt": lambda: bt_mlp(x_mlp),
+        }, device)
+        t_fp32, t_bnn, t_bt = best["fp32"], best["bnn"], best["bt"]
     mlp_rows.append({
         "name": "MLP-4L Inference (B=64)",
         "fp32_ms": t_fp32, "pt_bnn_ms": t_bnn, "bitorch_ms": t_bt,
@@ -227,9 +220,12 @@ def run_device_benchmarks(device: str):
         loss.backward()
         opt.step()
 
-    t_fp32 = bench_ms(lambda: train_step(fp32_mlp, opt_fp32), device, 3, 10)
-    t_bnn = bench_ms(lambda: train_step(pt_bnn_mlp, opt_bnn), device, 3, 10)
-    t_bt = bench_ms(lambda: train_step(bt_mlp, opt_bt), device, 3, 10)
+    best = best_ms({
+        "fp32": lambda: train_step(fp32_mlp, opt_fp32),
+        "bnn": lambda: train_step(pt_bnn_mlp, opt_bnn),
+        "bt": lambda: train_step(bt_mlp, opt_bt),
+    }, device)
+    t_fp32, t_bnn, t_bt = best["fp32"], best["bnn"], best["bt"]
     mlp_rows.append({
         "name": "MLP-4L Train Step (B=64)",
         "fp32_ms": t_fp32, "pt_bnn_ms": t_bnn, "bitorch_ms": t_bt,

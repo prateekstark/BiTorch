@@ -43,7 +43,8 @@ class BitLlamaConfig:
     bos_token_id: int = 1
     eos_token_id: int = 2
     model_type: str = "llama"
-    quant_mode: str = "w1a8"  # "w1a8" | "w1a32" | "w1a1"
+    quant_mode: str = "w1a8"  # "w1a8" | "w1a32" | "w1a1" | "w158a8" | "w1x2a8"
+    svid: bool = False        # OneBit / ARB-LLM row-column decomposition for 1-bit modes
     lora_rank: int = 0        # 0 = PackedBitLinear, >0 = BinaryLoRALinear
     lora_alpha: float = 16.0
 
@@ -51,7 +52,9 @@ class BitLlamaConfig:
         return self.head_dim if self.head_dim > 0 else (self.hidden_size // self.num_attention_heads)
 
     @classmethod
-    def from_hf_dict(cls, d: dict, quant_mode: str = "w1a8", lora_rank: int = 0) -> "BitLlamaConfig":
+    def from_hf_dict(
+        cls, d: dict, quant_mode: str = "w1a8", lora_rank: int = 0, svid: bool = False
+    ) -> "BitLlamaConfig":
         # Newer configs nest RoPE settings under "rope_parameters"; older ones use "rope_scaling".
         rope = d.get("rope_parameters") or d.get("rope_scaling") or {}
         rope_type = rope.get("rope_type", rope.get("type", "default"))
@@ -84,6 +87,7 @@ class BitLlamaConfig:
             eos_token_id=int(eos) if eos is not None else 2,
             model_type=m_type,
             quant_mode=quant_mode,
+            svid=svid,
             lora_rank=lora_rank,
         )
 
@@ -130,6 +134,10 @@ def _make_bit_linear(
     device=None,
 ) -> nn.Module:
     if cfg.lora_rank > 0:
+        if cfg.quant_mode not in ("w1a8", "w1a32", "w1a1"):
+            raise ValueError(
+                f"BinaryLoRALinear requires a 1-bit mode ('w1a8', 'w1a32', 'w1a1'), got '{cfg.quant_mode}'"
+            )
         return BinaryLoRALinear(
             in_features,
             out_features,
@@ -149,6 +157,7 @@ def _make_bit_linear(
         weight=weight,
         bias_tensor=bias_tensor,
         device=device,
+        svid=cfg.svid,
     )
 
 
@@ -193,9 +202,20 @@ class BitLlamaAttention(nn.Module):
         k = k * cos + _rotate_half(k) * sin
 
         if kv_cache is not None:
-            k = torch.cat([kv_cache[0], k], dim=2)
-            v = torch.cat([kv_cache[1], v], dim=2)
-        new_cache = (k, v)
+            if len(kv_cache) == 3:
+                k_buf, v_buf, pos = kv_cache
+                k_buf[:, :, pos : pos + T, :] = k
+                v_buf[:, :, pos : pos + T, :] = v
+                new_pos = pos + T
+                k = k_buf[:, :, :new_pos, :]
+                v = v_buf[:, :, :new_pos, :]
+                new_cache = (k_buf, v_buf, new_pos)
+            else:
+                k = torch.cat([kv_cache[0], k], dim=2)
+                v = torch.cat([kv_cache[1], v], dim=2)
+                new_cache = (k, v)
+        else:
+            new_cache = (k, v)
 
         if self.kv_groups > 1:
             k_exp = k.repeat_interleave(self.kv_groups, dim=1)
@@ -203,7 +223,8 @@ class BitLlamaAttention(nn.Module):
         else:
             k_exp, v_exp = k, v
 
-        if kv_cache is None:
+        past_len = (kv_cache[2] if len(kv_cache) == 3 else kv_cache[0].shape[2]) if kv_cache is not None else 0
+        if past_len == 0:
             out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=(T > 1))
         elif T == 1:
             out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=False)
@@ -269,8 +290,25 @@ class BitLlamaForCausalLM(nn.Module):
         self.tokenizer_json: Optional[str] = None
         self.gradient_checkpointing: bool = False
         self._drop_int8_head()
+        self._rope_cache: Optional[Tuple[int, torch.device, torch.dtype, torch.Tensor, torch.Tensor]] = None
         if device is not None:
             self.to(device)
+
+    def _get_rope(self, seq_len: int, offset: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        need = offset + seq_len
+        if (
+            self._rope_cache is None
+            or self._rope_cache[0] < need
+            or self._rope_cache[1] != device
+            or self._rope_cache[2] != dtype
+        ):
+            cap = max(need, min(self.config.max_position_embeddings, 4096))
+            cos_full, sin_full = _rope_cos_sin(
+                cap, 0, self.config.resolved_head_dim(), self.config.rope_theta, device, dtype
+            )
+            self._rope_cache = (cap, device, dtype, cos_full, sin_full)
+        _, _, _, cos_full, sin_full = self._rope_cache
+        return cos_full[:, :, offset : offset + seq_len, :], sin_full[:, :, offset : offset + seq_len, :]
 
     def _drop_int8_head(self) -> None:
         self._int8_head: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -292,6 +330,7 @@ class BitLlamaForCausalLM(nn.Module):
 
     def _apply(self, fn, *args, **kwargs):
         self._drop_int8_head()
+        self._rope_cache = None
         return super()._apply(fn, *args, **kwargs)
 
     def forward(
@@ -307,12 +346,14 @@ class BitLlamaForCausalLM(nn.Module):
         faster and slightly approximate, without gradients.
         """
         _, T = input_ids.shape
-        offset = kv_caches[0][0].shape[2] if (kv_caches is not None and len(kv_caches) > 0) else 0
+        if kv_caches is not None and len(kv_caches) > 0:
+            offset = kv_caches[0][2] if len(kv_caches[0]) == 3 else kv_caches[0][0].shape[2]
+        else:
+            offset = 0
         x = self.embed_tokens(input_ids).float()
         if self.gradient_checkpointing and self.training and torch.is_grad_enabled() and not x.requires_grad:
             x = x.detach().requires_grad_(True)
-        head_dim = self.config.resolved_head_dim()
-        cos, sin = _rope_cos_sin(T, offset, head_dim, self.config.rope_theta, x.device, x.dtype)
+        cos, sin = self._get_rope(T, offset, x.device, x.dtype)
 
         new_caches: List[Tuple[torch.Tensor, torch.Tensor]] = []
         for i, layer in enumerate(self.layers):
@@ -360,8 +401,19 @@ class BitLlamaForCausalLM(nn.Module):
         if eos_token_id is None:
             eos_token_id = self.config.eos_token_id
         generated = input_ids
+        B, T0 = generated.shape
+        max_len = T0 + max_new_tokens
+        head_dim = self.config.resolved_head_dim()
+        kv_caches = [
+            (
+                torch.empty((B, self.config.num_key_value_heads, max_len, head_dim), dtype=torch.float32, device=generated.device),
+                torch.empty((B, self.config.num_key_value_heads, max_len, head_dim), dtype=torch.float32, device=generated.device),
+                0,
+            )
+            for _ in range(len(self.layers))
+        ]
         logits, kv_caches = self.forward(
-            generated, kv_caches=None, last_logits_only=True, int8_head=int8_head
+            generated, kv_caches=kv_caches, last_logits_only=True, int8_head=int8_head
         )
 
         for step in range(max_new_tokens):
@@ -441,6 +493,13 @@ class BitLlamaForCausalLM(nn.Module):
                 bits = BF.pack_bits(mod.lam) if isinstance(mod, BayesBinaryLinear) else mod.w_packed
                 sd[f"{name}.w_packed"] = BF.repack_bits(bits.detach(), mod.in_features, "cpu")
                 sd[f"{name}.alpha"] = mod.alpha.detach().cpu().half()
+                if isinstance(mod, PackedBitLinear):
+                    if mod.w_packed2 is not None:
+                        sd[f"{name}.w_packed2"] = BF.repack_bits(mod.w_packed2.detach(), mod.in_features, "cpu")
+                    if mod.alpha2 is not None:
+                        sd[f"{name}.alpha2"] = mod.alpha2.detach().cpu().half()
+                    if mod.col_scale is not None:
+                        sd[f"{name}.col_scale"] = mod.col_scale.detach().cpu().half()
                 if mod.bias is not None:
                     sd[f"{name}.bias"] = mod.bias.detach().cpu().half()
                 if isinstance(mod, BinaryLoRALinear):
@@ -496,6 +555,13 @@ class BitLlamaForCausalLM(nn.Module):
                 if isinstance(mod, (PackedBitLinear, BinaryLoRALinear)):
                     mod._buffers["w_packed"] = sd[f"{name}.w_packed"].contiguous()
                     mod._buffers["alpha"] = sd[f"{name}.alpha"].float().contiguous()
+                    if isinstance(mod, PackedBitLinear):
+                        if f"{name}.w_packed2" in sd:
+                            mod._buffers["w_packed2"] = sd[f"{name}.w_packed2"].contiguous()
+                        if f"{name}.alpha2" in sd:
+                            mod._buffers["alpha2"] = sd[f"{name}.alpha2"].float().contiguous()
+                        if f"{name}.col_scale" in sd:
+                            mod._buffers["col_scale"] = sd[f"{name}.col_scale"].float().contiguous()
                     if f"{name}.bias" in sd:
                         mod._buffers["bias"] = sd[f"{name}.bias"].float().contiguous()
                     if isinstance(mod, BinaryLoRALinear):
@@ -514,9 +580,10 @@ class BitLlamaForCausalLM(nn.Module):
         lora_rank: int = 0,
         device: Union[str, torch.device] = "cpu",
         revision: Optional[str] = None,
+        svid: bool = False,
     ) -> "BitLlamaForCausalLM":
         """Download/load a Hugging Face Llama/SmolLM/Qwen2/Mistral model and
-        stream-pack all linear projections directly to 1-bit weights."""
+        stream-pack all linear projections directly to 1-bit / 1.58-bit / dual-basis weights."""
         if os.path.isdir(repo_or_dir):
             local_dir = repo_or_dir
         else:
@@ -530,7 +597,7 @@ class BitLlamaForCausalLM(nn.Module):
         with open(os.path.join(local_dir, "config.json"), "r", encoding="utf-8") as f:
             hf_cfg = json.load(f)
 
-        cfg = BitLlamaConfig.from_hf_dict(hf_cfg, quant_mode=mode, lora_rank=lora_rank)
+        cfg = BitLlamaConfig.from_hf_dict(hf_cfg, quant_mode=mode, lora_rank=lora_rank, svid=svid)
         target_dev = torch.device(device)
 
         from safetensors import safe_open
@@ -593,9 +660,12 @@ class BitLlamaForCausalLM(nn.Module):
                     for suffix, getter in proj_map:
                         mod = getter(layer)
                         w = get_tensor(f"{prefix}.{suffix}.weight")
-                        wp, alpha = BF.pack_bits_with_alpha(w)
-                        mod._buffers["w_packed"] = wp
-                        mod._buffers["alpha"] = alpha
+                        if isinstance(mod, PackedBitLinear):
+                            mod.pack_from_weight(w)
+                        else:
+                            wp, alpha = BF.pack_bits_with_alpha(w)
+                            mod._buffers["w_packed"] = wp
+                            mod._buffers["alpha"] = alpha
                         b_key = f"{prefix}.{suffix}.bias"
                         if b_key in key_to_file:
                             mod._buffers["bias"] = get_tensor(b_key)

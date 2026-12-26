@@ -119,28 +119,36 @@ class PackedWeightMixin:
 
 
 class PackedBufferMixin:
-    """Keeps an integer `w_packed` buffer intact across `.to()` / dtype casts / state_dicts.
+    """Keeps integer packed bit buffers (`w_packed`, optional `w_packed2`) intact across `.to()` / dtype casts / state_dicts.
 
     CPU words are int64 and CUDA words int32, so moves between them re-pack the words.
     """
 
+    _packed_buffer_names = ("w_packed", "w_packed2")
+
     def _apply(self, fn, *args, **kwargs):
-        old = self._buffers["w_packed"]
-        # Hide the bits so dtype casts (.half() / .float()) never touch them.
-        self._buffers["w_packed"] = None
+        saved = {}
+        for name in self._packed_buffer_names:
+            if name in self._buffers:
+                saved[name] = self._buffers[name]
+                # Hide the bits so dtype casts (.half() / .float()) never touch them.
+                self._buffers[name] = None
         try:
             super()._apply(fn, *args, **kwargs)
         finally:
-            self._buffers["w_packed"] = old
-        if old is not None:
-            self._buffers["w_packed"] = BF.repack_bits(old, self.in_features, self.alpha.device)
+            for name, old in saved.items():
+                self._buffers[name] = old
+        for name, old in saved.items():
+            if old is not None:
+                self._buffers[name] = BF.repack_bits(old, self.in_features, self.alpha.device)
         return self
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        key = prefix + "w_packed"
-        src, dst = state_dict.get(key), self._buffers["w_packed"]
-        if src is not None and dst is not None and src.dtype != dst.dtype:
-            state_dict[key] = BF.repack_bits(src, self.in_features, dst.device)
+        for name in self._packed_buffer_names:
+            key = prefix + name
+            src, dst = state_dict.get(key), self._buffers.get(name)
+            if src is not None and dst is not None and src.dtype != dst.dtype:
+                state_dict[key] = BF.repack_bits(src, self.in_features, dst.device)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 

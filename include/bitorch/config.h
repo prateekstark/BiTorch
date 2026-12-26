@@ -5,9 +5,9 @@
 #include <string>
 
 #define BITORCH_VERSION_MAJOR 1
-#define BITORCH_VERSION_MINOR 0
+#define BITORCH_VERSION_MINOR 1
 #define BITORCH_VERSION_PATCH 0
-#define BITORCH_VERSION_STRING "1.0.0"
+#define BITORCH_VERSION_STRING "1.1.0"
 
 namespace bitorch {
 

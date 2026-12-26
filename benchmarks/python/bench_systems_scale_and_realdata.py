@@ -23,22 +23,12 @@ import bitorch.functional as BF
 import bitorch.nn as bnn
 import bitorch.optim as boptim
 import bitorch.ff as bff
+from _timing import best_ms
 
 
 def sync(device: str):
     if device == "cuda":
         torch.cuda.synchronize()
-
-
-def bench_ms(fn, device: str, warmup: int = 5, iters: int = 15) -> float:
-    for _ in range(warmup):
-        fn()
-    sync(device)
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        fn()
-    sync(device)
-    return (time.perf_counter() - t0) * 1000.0 / iters
 
 
 # ============================================================================
@@ -61,10 +51,13 @@ def bench_phase1_w1a8_and_checkpoint():
             lin = nn.Linear(K, N).to(device).eval()
 
             with torch.no_grad():
-                t_fp32 = bench_ms(lambda: lin(x), device)
-                t_w1a32 = bench_ms(lambda: BF.w1a32_linear_packed(x, w_p, K, alpha, b), device)
-                t_w1a8 = bench_ms(lambda: BF.w1a8_linear_packed(x, w_p, K, alpha, b), device)
-                t_w1a1 = bench_ms(lambda: BF.binary_linear_packed(x, w_p, K, alpha, b), device)
+                best = best_ms({
+                    "fp32": lambda: lin(x),
+                    "w1a32": lambda: BF.w1a32_linear_packed(x, w_p, K, alpha, b),
+                    "w1a8": lambda: BF.w1a8_linear_packed(x, w_p, K, alpha, b),
+                    "w1a1": lambda: BF.binary_linear_packed(x, w_p, K, alpha, b),
+                }, device)
+            t_fp32, t_w1a32, t_w1a8, t_w1a1 = (best[k] for k in ("fp32", "w1a32", "w1a8", "w1a1"))
 
             print(
                 f"{f'{M}x{K}->{N}':<24}"

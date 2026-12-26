@@ -89,6 +89,36 @@ void w1a8_gemm_cpu(
     int64_t N,
     int64_t K);
 
+/// BitNet b1.58 Ternary W1.58A8 GEMM on CPU (INT8 per-token A x ternary weights in {-1, 0, +1}):
+///   W[n, k] = B_pos[n, k] - B_neg[n, k] in {-1, 0, +1}
+///   C[m, n] = (s_m * alpha[n]) * sum_k (Q_int8[m, k] * W[n, k]) + bias[n]
+/// Quantizes and builds LUT tables ONCE, evaluating both bit-planes against L1-resident tables.
+void w158a8_gemm_cpu(
+    const float* A,
+    const uint64_t* B_pos,
+    const uint64_t* B_neg,
+    float* C,
+    const float* alpha,
+    const float* bias,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
+/// Dual-basis 1-bit W1x2A8 GEMM on CPU (BiLLM / ARB-LLM residual 2-basis binary):
+///   C[m, n] = s_m * (alpha1[n] * dot(Q_m, sign(B1[n])) + alpha2[n] * dot(Q_m, sign(B2[n]))) + bias[n]
+/// Quantizes and builds LUT tables ONCE, evaluating both binary bases in a single fused pass.
+void w1x2a8_gemm_cpu(
+    const float* A,
+    const uint64_t* B1_packed,
+    const uint64_t* B2_packed,
+    float* C,
+    const float* alpha1,
+    const float* alpha2,
+    const float* bias,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
 /// Symmetric per-row INT8 quantization of W [N, K] into the padded layout of w8_gemm_cpu.
 void quantize_int8_cpu(const float* W, int8_t* W_q, float* scale, int64_t N, int64_t K);
 
@@ -232,6 +262,39 @@ void w1a8_gemm_cuda(
     int64_t N,
     int64_t K);
 
+/// BitNet b1.58 Ternary W1.58A8 GEMM on CUDA (INT8 per-token A x ternary weights in {-1, 0, +1}).
+/// Quantizes activations into 8 bit-planes ONCE and evaluates popc(plane & B_pos) - popc(plane & B_neg).
+void w158a8_gemm_cuda(
+    const float* A,
+    uint32_t* planes_scratch,
+    int32_t* q_sums_scratch,
+    float* scales_scratch,
+    const uint32_t* B_pos,
+    const uint32_t* B_neg,
+    float* C,
+    const float* alpha,
+    const float* bias,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
+/// Dual-basis 1-bit W1x2A8 GEMM on CUDA (BiLLM / ARB-LLM residual 2-basis binary).
+/// Quantizes activations into 8 bit-planes ONCE and evaluates both binary bases in a single pass.
+void w1x2a8_gemm_cuda(
+    const float* A,
+    uint32_t* planes_scratch,
+    int32_t* q_sums_scratch,
+    float* scales_scratch,
+    const uint32_t* B1_packed,
+    const uint32_t* B2_packed,
+    float* C,
+    const float* alpha1,
+    const float* alpha2,
+    const float* bias,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
 /// INT8-weight GEMM on CUDA with FP32 activations: C[m, n] = scale[n] * sum_k (A[m, k] * W[n, k]).
 /// W: [ceil(N/32), ceil(K/4), 32] words; word [p, w, r] holds weights 4w..4w+3 of row 32p + r.
 void w8_gemm_cuda(
@@ -315,6 +378,25 @@ torch::Tensor w1a8_linear_packed(
     const torch::Tensor& weight_packed,
     int64_t in_features,
     const c10::optional<torch::Tensor>& alpha = c10::nullopt,
+    const c10::optional<torch::Tensor>& bias = c10::nullopt);
+
+/// Unified BitNet b1.58 Ternary W1.58A8 GEMM dispatch (per-token INT8 A x ternary {pos, neg}).
+torch::Tensor w158a8_linear_packed(
+    const torch::Tensor& input,
+    const torch::Tensor& pos_packed,
+    const torch::Tensor& neg_packed,
+    int64_t in_features,
+    const c10::optional<torch::Tensor>& alpha = c10::nullopt,
+    const c10::optional<torch::Tensor>& bias = c10::nullopt);
+
+/// Unified Dual-Basis 1-bit W1x2A8 GEMM dispatch (per-token INT8 A x (alpha1*B1 + alpha2*B2)).
+torch::Tensor w1x2a8_linear_packed(
+    const torch::Tensor& input,
+    const torch::Tensor& w1_packed,
+    const torch::Tensor& w2_packed,
+    int64_t in_features,
+    const torch::Tensor& alpha1,
+    const torch::Tensor& alpha2,
     const c10::optional<torch::Tensor>& bias = c10::nullopt);
 
 /// Quantize a CPU weight [N, K] of any floating dtype for int8_linear. Returns {weight_q, scale}.

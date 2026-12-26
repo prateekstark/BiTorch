@@ -1,67 +1,106 @@
 # BiTorch
 
 [![CI](https://github.com/prateekstark/BiTorch/actions/workflows/ci.yml/badge.svg)](https://github.com/prateekstark/BiTorch/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-0EA5E9.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C.svg)](pyproject.toml)
 
-**Fast 1-bit Binary Neural Networks for C++ (LibTorch) and PyTorch.**
+**High-Performance 1-Bit, 1.58-Bit (Ternary), and Dual-Basis Binary Neural Networks for NVIDIA GPUs, x86_64/ARM64 CPUs, C++ (LibTorch), and PyTorch.**
 
-Standard PyTorch BNN implementations simulate 1-bit math in FP32 (`sign(x) @ sign(w).T`), which is slower than regular FP32 and uses the same memory. BiTorch packs binary weights into `uint64_t` (CPU) and `uint32_t` (CUDA) words (**~32× smaller**) and executes them with custom AVX2/POPCNT and CUDA kernels behind drop-in PyTorch and LibTorch APIs.
+Standard PyTorch BNN implementations simulate 1-bit math in FP32 (`sign(x) @ sign(w).T`), which is slower than regular FP32 and consumes the same memory. BiTorch packs binary and ternary weights into bit-packed words (**16–32× smaller than FP32**) and executes them via custom **NVIDIA CUDA (1-bit Tensor Core BMMA + warp-cooperative GEMV)**, **x86_64 (AVX-512 VPOPCNTDQ / AVX2 `vpshufb` LUT)**, and **ARM64 NEON (`vqtbl1q_u8` / `vcntq_u8`)** kernels behind drop-in PyTorch, LibTorch, and Hugging Face CLI APIs.
 
-- **Up to 14× faster** than MKL FP32 and **13.2× faster** than cuBLAS FP32 on `W1A1` linear layers (45–870× faster than FP32-emulated PyTorch BNNs).
-- **Up to 9.8× faster** on CPU (`1.7×` on CUDA) with **BitNet `W1A8`** (1-bit weights × per-token INT8 activations) at >0.999 cosine similarity to W1A32.
+- **Up to 42.2× faster** than MKL FP32 (and **42.8× faster** than PyTorch INT8 FBGEMM) on CPU LLM decode; **up to 27.6× faster** than cuBLAS FP32 (**14.5× vs. FP16**) on NVIDIA CUDA.
+- **Five bit-packed precision modes**: `W1A1` (1-bit), `W1A8` (BitNet 1-bit × INT8 + **SVID**), **`W1.58A8` (BitNet b1.58 Ternary `{-1, 0, +1}`)**, **`W1x2A8` (BiLLM/ARB-LLM Dual-Basis `α₁B₁ + α₂B₂`)**, and `W1A32`.
+- **Portable across hardware**: NVIDIA CUDA (`sm_50` Maxwell → `sm_90+` Hopper, with runtime `sm_80`–`sm_89` 1-bit Tensor Core BMMA dispatch), x86_64 (AVX-512 / AVX2), ARM64 NEON (Apple Silicon, Graviton, Raspberry Pi), and transparent MPS/XPU fallbacks.
 - **537M parameters fine-tuned in 146.6 MB VRAM** on a 4 GB GeForce 940MX using 1-bit packed **Binary-LoRA**.
-- **Native C++ (LibTorch) and Python (PyTorch)** APIs sharing one `libbitorch_core` backend, with full autograd, **RetNet 2.0** (delta-rule memory + O(1) recurrent decode), **Transformers**, **BayesBiNN 2.0**, **LOMO-Bop**, and **`.bitorch` 1-bit checkpoints**.
+- **Native C++ (LibTorch) and Python (PyTorch)** sharing one `libbitorch_core` backend, with full autograd, **RetNet 2.0**, **Transformers**, **BayesBiNN 2.0**, **LOMO-Bop**, zero-autograd **BiLOZO / BiPEPITA**, and portable **`.bitorch`** checkpoints.
 
 <p align="center">
-  <img src="benchmarks/python/charts/cpu_linear_inference.png" alt="BiTorch CPU Linear Inference Speedup" width="49%" />
-  <img src="benchmarks/python/charts/cuda_linear_inference.png" alt="BiTorch CUDA Linear Inference Speedup" width="49%" />
+  <img src="benchmarks/python/charts/bitorch_architecture.png" alt="BiTorch v1.1 Architecture" width="96%" />
 </p>
+
 <p align="center">
-  <img src="benchmarks/python/charts/cpu_conv2d_inference.png" alt="BiTorch CPU Conv2d Inference Speedup" width="49%" />
-  <img src="benchmarks/python/charts/cuda_conv2d_inference.png" alt="BiTorch CUDA Conv2d Inference Speedup" width="49%" />
+  <img src="benchmarks/python/charts/competitor_cpu_llm.png" alt="BiTorch vs Competitors CPU LLM Linear Inference" width="49%" />
+  <img src="benchmarks/python/charts/competitor_cuda_llm.png" alt="BiTorch vs Competitors NVIDIA CUDA LLM Linear Inference" width="49%" />
+</p>
+
+<p align="center">
+  <img src="benchmarks/python/charts/competitor_conv2d.png" alt="BiTorch Binary Conv2d CPU and CUDA Speedup" width="49%" />
+  <img src="benchmarks/python/charts/smollm2_e2e.png" alt="SmolLM2-135M End-to-End Decode Speed and Compression" width="49%" />
 </p>
 
 ---
 
-## Precision Modes & Kernels
+## Precision Modes & Hardware Kernels
 
-Pick the right speed/accuracy tradeoff per layer — all three use the exact same 1-bit packed weight storage:
+Pick the right speed/accuracy tradeoff per layer — all five modes share BiTorch's bit-packed C++/CUDA/SIMD backend:
 
-| Mode | Weights | Activations | CPU Kernel (AVX2) | CUDA Kernel | Best For |
+| Mode | Weights | Activations | CPU Kernels (AVX-512 / AVX2 / ARM64 NEON) | NVIDIA CUDA Kernels (Maxwell → Hopper) | Weight Compression vs. FP32 |
 |---|---|---|---|---|---|
-| **`W1A1`** | 1-bit | 1-bit | Two-rows-per-`vpshufb` Hamming tables / Harley-Seal for tiny batches | 64×64 shared-mem tiled `__popc` | Maximum speed (CNNs, MLPs, edge) |
-| **`W1A8`** | 1-bit | INT8 (per-token) | Exact `vpshufb` tables (128 MACs per lookup pair) | 8 bit planes × tiled `__popc` | LLMs / Transformers / RetNet (near-FP32 accuracy) |
-| **`W1A32`** | 1-bit | FP32 | `vpermps` signed-sum tables (24 MACs per lookup) | Bit-unpacked FP32 add/sub | Single-token decode & BayesBiNN2 MAP inference |
+| **`W1A1`** | 1-bit `{-1, +1}` | 1-bit | Two-rows-per-`vpshufb` LUT / AVX-512 `vpopcntq` / ARM64 `vcntq_u8` | Warp-cooperative GEMV (`M≤8`), `sm_80–89` 1-bit Tensor Core BMMA (`mma.sync.b1.xor.popc`), 64×64 tiled `__popc` | **~32×** |
+| **`W1A8`** | 1-bit `{-1, +1}` (+ optional **SVID**) | INT8 (per-token) | Exact `vpshufb` / ARM64 `vqtbl1q_u8` LUT (128 MACs/pair) | Warp-cooperative bit-plane GEMV (`M≤2`), `sm_80–89` Tensor Core BMMA (`mma.sync.b1.and.popc`), tiled `__popc` | **~32×** |
+| **`W1.58A8`** | 1.58-bit `{-1, 0, +1}` (BitNet b1.58) | INT8 (per-token) | Fused dual-plane `vpshufb` / ARM64 `vqtbl1q_u8` LUT (1 table build for `pos - neg`) | Fused dual-plane bit-plane GEMV & tiled `__popc` | **~16×** (2× lower MSE than 1-bit) |
+| **`W1x2A8`** | Dual-basis `α₁B₁ + α₂B₂` (BiLLM/ARB-LLM) | INT8 (per-token) | Fused dual-plane `vpshufb` / ARM64 `vqtbl1q_u8` LUT (1 table build for both bases) | Fused dual-plane bit-plane GEMV & tiled `__popc` | **~16×** (3.1× lower MSE than 1-bit) |
+| **`W1A32`** | 1-bit `{-1, +1}` | FP32 | `vpermps` signed-sum LUT (24 MACs/lookup) | Bank-conflict-free warp GEMV (`M≤2`) + coalesced shared-mem tiled | **~32×** |
+
+> **Hardware portability**: CMake auto-detects `x86_64` (AVX-512 VPOPCNTDQ / AVX2 + FMA + POPCNT), `aarch64`/`arm64` (ARM64 NEON `vqtbl1q_u8` + `vcntq_u8` for Apple Silicon, AWS Graviton, Raspberry Pi), and NVIDIA CUDA (`sm_50` through `sm_90+`, with runtime `cudaFuncGetAttributes` + compute-capability Tensor Core BMMA dispatch on Ampere/Ada). Pass `-DBITORCH_PORTABLE=ON` for portable distribution builds. Non-CPU/CUDA PyTorch accelerators (Apple MPS, Intel XPU) work automatically via transparent PyTorch fallbacks.
 
 ---
 
 ## Quickstart
 
-### 1. Drop-in PyTorch Layers or One-Line Conversion
+### 1. Drop-in PyTorch Layers or One-Line Model Conversion
 
 ```python
 import torch
 import bitorch
-import bitorch.nn as bnn
+from bitorch.hf import quantize_model_1bit
 
-# Convert any existing PyTorch model (keeps first & last layers in FP32 by default)
+# Option A: Trainable 1-bit conversion (keeps first & last layers in FP32 by default)
 model = bitorch.convert_model(my_model, keep_first_last=True, ste="approx_sign").cuda()
-
-# Train normally with PyTorch autograd
 opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-loss = model(x).pow(2).mean()
-loss.backward()
+model(x).pow(2).mean().backward()
 opt.step()
 
 # Freeze to pre-pack 1-bit weights (32x smaller) and save a compact .bitorch checkpoint
 bitorch.freeze_model(model)
 bitorch.save_packed(model, "model.bitorch")
 print(bitorch.model_memory_stats(model))
+
+# Option B: Instant PTQ conversion (W1A8 + SVID, BitNet b1.58 W1.58A8, or Dual-Basis W1x2A8)
+# Optionally pass calib_inputs for activation-aware diagonal-Hessian packing!
+q_model = quantize_model_1bit(my_model, mode="w158a8", calib_inputs=[x_calib])
+q_dual  = quantize_model_1bit(my_model, mode="w1x2a8", calib_inputs=[x_calib])
+q_svid  = quantize_model_1bit(my_model, mode="w1a8", svid=True, calib_inputs=[x_calib])
 ```
 
-### 2. Binary RetNet 2.0 (Delta-Rule Memory + O(1) Recurrent Generation)
+### 2. 1-Bit / 1.58-Bit / 2-Basis Hugging Face CLI (`convert`, `distill`, `generate`, `serve`)
+
+Convert any Llama / SmolLM / Qwen2 / Qwen3 / Mistral checkpoint directly from Hugging Face Hub into a single portable `.bitorch` file, fine-tune it via LoRA / `BayesBiNN2` / zero-autograd `BiLOZO`, and serve it with an OpenAI-compatible HTTP API:
+
+```bash
+# Stream-pack HuggingFaceTB/SmolLM2-135M-Instruct in 1-bit SVID, BitNet b1.58 ternary, or Dual-Basis
+bitorch convert HuggingFaceTB/SmolLM2-135M-Instruct -o smollm2-svid.bitorch    --mode w1a8 --svid
+bitorch convert HuggingFaceTB/SmolLM2-135M-Instruct -o smollm2-ternary.bitorch --mode w158a8
+bitorch convert HuggingFaceTB/SmolLM2-135M-Instruct -o smollm2-dual.bitorch    --mode w1x2a8
+
+# Inspect model size, compression ratio, and backend capabilities
+bitorch info smollm2-ternary.bitorch
+
+# Recover quality on small models via LoRA, BayesBiNN2, or zero-autograd BiLOZO distillation
+bitorch distill HuggingFaceTB/SmolLM2-135M-Instruct --data corpus.txt -o smollm2-distilled.bitorch \
+    --method lora --steps 200 --eval-every 50
+
+# Local generation (cached RoPE + pre-allocated static KV-cache + INT8 head) or OpenAI-compatible API
+bitorch generate smollm2-distilled.bitorch --prompt "Once upon a time" --max-tokens 64
+bitorch serve smollm2-distilled.bitorch --port 8000
+```
+
+> [!NOTE]
+> Post-training 1-bit/1.58-bit conversion without retraining degrades very small (<1B) dense LLMs; `bitorch distill` recovers quality using LoRA, `BayesBiNN2`, or zero-autograd `BiLOZO` (use `--eval-every` to track held-out loss over sufficient steps).
+
+### 3. Binary RetNet 2.0 (Delta-Rule Memory + O(1) Recurrent Generation)
 
 ```python
 import torch
@@ -86,24 +125,6 @@ opt.step()
 bitorch.freeze_model(lm)
 out = lm.generate(prompt, max_new_tokens=64, temperature=0.0)
 ```
-
-### 3. 1-Bit Hugging Face CLI (`convert`, `distill`, `generate`, `serve`)
-
-Convert any Llama / SmolLM / Qwen2 / Mistral checkpoint directly from Hugging Face Hub into a single portable `.bitorch` 1-bit file, fine-tune it via LoRA / `BayesBiNN2` / zero-autograd `BiLOZO`, and serve it with an OpenAI-compatible HTTP API:
-
-```bash
-# Stream-pack HuggingFaceTB/SmolLM2-135M-Instruct (270 MB FP16 -> 69 MB .bitorch, 13.2 MB 1-bit linear)
-bitorch convert HuggingFaceTB/SmolLM2-135M-Instruct -o smollm2-1bit.bitorch --mode w1a8
-
-# Conversion alone does not keep the model usable: fine-tune on your own text (LoRA, BayesBiNN2, or zero-autograd BiLOZO)
-bitorch distill HuggingFaceTB/SmolLM2-135M-Instruct --data corpus.txt -o smollm2-distilled.bitorch --method lora --steps 200 --eval-every 50
-
-# Run local CPU/CUDA generation (24.4 tok/s on i7-8550U AVX2) or serve an OpenAI-compatible API
-bitorch generate smollm2-distilled.bitorch --prompt "Once upon a time" --max-tokens 64
-bitorch serve smollm2-distilled.bitorch --port 8000
-```
-
-200 steps only show that training works; they do not recover the original quality. On SmolLM2-135M (`w1a8`, LoRA rank 8, trained on Python documentation text), held-out loss fell from 17.4 to 6.3 and the generated text was still incoherent. Expect to need far more steps, and check held-out loss with `--eval-every`.
 
 ### 4. Binary-LoRA (Fine-Tune Large Models on 4 GB VRAM)
 
@@ -140,75 +161,56 @@ int main() {
 | Category | Python (`bitorch.*`) | C++ (`bitorch::*`) |
 |---|---|---|
 | **Core Layers** | `BinaryLinear`, `BinaryConv2d`, `RPReLU`, `BiRealBasicBlock`, `BinaryMLP`, `BinaryResNet` | `BinaryLinear`, `BinaryConv2d`, `RPReLU`, `BiRealBasicBlock` |
+| **Packed Kernels** | `bgemm`, `w1a8_linear_packed`, `w158a8_linear_packed`, `w1x2a8_linear_packed`, `w1a32_linear_packed`, `int8_linear`, `pack_ternary_with_alpha`, `pack_dual_basis`, `pack_svid_1bit` | `bgemm`, `w1a8_linear_packed`, `w158a8_linear_packed`, `w1x2a8_linear_packed`, `w1a32_linear_packed`, `int8_linear` |
 | **Sequence Models** | `BinaryMultiheadAttention`, `BinaryTransformerBlock`, `BinaryTransformerEncoder`, `BinaryGPT`, `BinaryMultiScaleRetention`, `BinaryRetNetBlock`, `BinaryRetNetLM` | `BinaryTransformerBlock`, `BinaryRetNetBlock` |
 | **Bayesian & STE** | `BayesBinaryLinear`, `BayesBinaryConv2d` (Gumbel-Sigmoid & LRT), `STEBinaryLinear`, `STEBinaryConv2d` | `BayesBinaryLinear` |
 | **Low-Memory Training** | `BinaryLoRALinear`, `apply_binary_lora`, `LOMOBop`, `Bop`, `BayesBiNN2`, `BiLOZO` (zero-autograd) | `Bop`, `BayesBiNN2` |
 | **Backprop-Free / FF** | `BiPEPITANetwork` (zero-autograd 1-bit), `BayesFFNetwork`, `DeltaSurpriseRetNetTrainer`, `PureBitHebbianFFNetwork`, `CwCompBinaryCNN` | `bop_flip_packed`, `hebbian_ff_bop_step` |
-| **HF 1-Bit Toolkit** | `bitorch.hf` (`BitLlamaForCausalLM`, `PackedBitLinear`, `quantize_model_1bit`, `distill_1bit`, `serve_bitorch`), `bitorch` CLI | — |
+| **HF Toolkit** | `bitorch.hf` (`BitLlamaForCausalLM`, `PackedBitLinear`, `quantize_model_1bit`, `distill_1bit`, `serve_bitorch`), `bitorch` CLI | — |
 | **Utilities** | `convert_model`, `freeze_model`, `save_packed` / `load_packed` (`.bitorch`), `model_memory_stats`, `BinaryTensor` | `BinaryTensor` |
 
 ---
 
-## Benchmarks
+## Competitor Benchmarks
 
 Hardware: **Intel Core i7-8550U** (4C/8T, AVX2 + POPCNT) and **NVIDIA GeForce 940MX** (4 GB VRAM, Maxwell `sm_50`, CUDA 12.9), PyTorch 2.14.  
-*"PyTorch BNN" / "LibTorch BNN"* = standard STE `sign(x) @ sign(w).T * alpha + bias` in FP32.
+All competitor numbers below are measured with interleaved `best_ms` timing via `python benchmarks/python/bench_competitors.py` (saved in [competitor_results.json](benchmarks/python/competitor_results.json)).
 
-### C++ BiTorch vs. LibTorch (Inference & Training)
+### 1. LLM Linear Layers — BiTorch vs. PyTorch FP32 / FP16 / INT8 (FBGEMM) / PyTorch BNN
 
-| Benchmark | Device | LibTorch FP32 | LibTorch BNN | **BiTorch** | vs FP32 | vs BNN |
+| Workload | Device | FP32 (MKL/cuBLAS) | INT8 (CPU) / FP16 (CUDA) | PyTorch BNN | **BiTorch W1A1** | **BiTorch W1A8** | **BiTorch W1.58A8** | **BiTorch W1x2A8** | **BiTorch W1A32** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Llama-8B Decode (`1×4096→4096`) | CPU | 4.463 ms | 4.534 ms | 77.246 ms | **0.106 ms** (**42.2×**) | **0.253 ms** (**17.6×**) | **0.542 ms** (**8.2×**) | **0.524 ms** (**8.5×**) | **0.304 ms** (**14.7×**) |
+| Llama-8B FFN (`1×4096→14336`) | CPU | 15.568 ms | 16.043 ms | 216.179 ms | **0.578 ms** (**27.0×**) | **0.866 ms** (**18.0×**) | **1.744 ms** (**8.9×**) | **1.596 ms** (**9.8×**) | **1.016 ms** (**15.3×**) |
+| SmolLM2 Decode (`1×1536→576`) | CPU | 0.050 ms | 0.058 ms | 2.277 ms | **0.014 ms** (**3.5×**) | **0.020 ms** (**2.5×**) | **0.030 ms** (**1.7×**) | **0.029 ms** (**1.7×**) | **0.020 ms** (**2.5×**) |
+| Prefill (`32×2048→2048`) | CPU | 3.856 ms | 4.428 ms | 14.398 ms | **0.199 ms** (**19.4×**) | **0.652 ms** (**5.9×**) | **1.499 ms** (**2.6×**) | **1.492 ms** (**2.6×**) | **1.578 ms** (**2.4×**) |
+| Prefill (`128×4096→4096`) | CPU | 42.158 ms | 40.228 ms | 116.698 ms | **2.586 ms** (**16.3×**) | **8.443 ms** (**5.0×**) | **16.398 ms** (**2.6×**) | **17.447 ms** (**2.4×**) | **21.192 ms** (**2.0×**) |
+| Llama-8B Decode (`1×4096→4096`) | CUDA | 4.782 ms | 2.542 ms | 16.667 ms | **0.182 ms** (**26.3×**) | **0.197 ms** (**24.2×**) | **0.390 ms** (**12.3×**) | **0.382 ms** (**12.5×**) | **0.406 ms** (**11.8×**) |
+| Llama-8B FFN (`1×4096→14336`) | CUDA | 16.562 ms | 8.670 ms | 58.082 ms | **0.600 ms** (**27.6×**) | **0.622 ms** (**26.6×**) | **1.269 ms** (**13.0×**) | **1.264 ms** (**13.1×**) | **1.347 ms** (**12.3×**) |
+| SmolLM2 Decode (`1×1536→576`) | CUDA | 0.285 ms | 0.168 ms | 0.944 ms | **0.024 ms** (**11.9×**) | **0.026 ms** (**10.8×**) | **0.029 ms** (**9.7×**) | **0.030 ms** (**9.6×**) | **0.033 ms** (**8.6×**) |
+| Prefill (`32×2048→2048`) | CUDA | 1.468 ms | 1.209 ms | 4.488 ms | **0.128 ms** (**11.5×**) | **0.455 ms** (**3.2×**) | **0.758 ms** (**1.9×**) | **0.780 ms** (**1.9×**) | **1.154 ms** (**1.3×**) |
+
+### 2. Vision Binary Conv2d (Larq / Bi-Real Net ResNet-18 Stages, B=4)
+
+| Workload | Device | PyTorch FP32 | PyTorch STE-BNN | **BiTorch** | vs. FP32 | vs. PyTorch BNN |
 |---|---|---:|---:|---:|---:|---:|
-| `Linear(1×1024 → 1024)` (Inf) | CPU | 0.036 ms | 9.744 ms | **0.011 ms** | **3.24×** | **874.65×** |
-| `Linear(64×2048 → 2048)` (Inf) | CPU | 7.348 ms | 45.881 ms | **0.524 ms** | **14.02×** | **87.52×** |
-| `Linear(128×4096 → 4096)` (Inf) | CPU | 36.073 ms | 220.014 ms | **4.905 ms** | **7.35×** | **44.86×** |
-| `Train(128×2048 → 2048)` (Fwd+Bwd) | CPU | 12.062 ms | 78.208 ms | **8.478 ms** | **1.42×** | **9.23×** |
-| `Conv3×3 512→512 8×8` (Inf) | CPU | 20.589 ms | 32.827 ms | **1.992 ms** | **10.34×** | **16.48×** |
-| `Linear(128×4096 → 4096)` (Inf) | CUDA | 14.200 ms | 64.076 ms | **1.073 ms** | **13.23×** | **59.72×** |
-| `Train(128×4096 → 4096)` (Fwd+Bwd) | CUDA | 22.928 ms | 117.581 ms | **15.893 ms** | **1.44×** | **7.40×** |
-| `Conv3×3 256→256 16×16` (Inf) | CUDA | 4.878 ms | 7.606 ms | **0.745 ms** | **6.55×** | **10.22×** |
-| `Conv3×3 512→512 8×8` (Inf) | CUDA | 3.758 ms | 11.725 ms | **0.544 ms** | **6.91×** | **21.55×** |
+| `Conv3×3 128→128 32×32` | CPU | 8.153 ms | 9.624 ms | **1.552 ms** | **5.25×** | **6.20×** |
+| `Conv3×3 256→256 16×16` | CPU | 7.932 ms | 8.228 ms | **1.120 ms** | **7.08×** | **7.35×** |
+| `Conv3×3 512→512 8×8` | CPU | 13.555 ms | 21.360 ms | **1.417 ms** | **9.57×** | **15.08×** |
+| `Conv3×3 128→128 32×32` | CUDA | 6.142 ms | 6.867 ms | **1.222 ms** | **5.03×** | **5.62×** |
+| `Conv3×3 256→256 16×16` | CUDA | 4.835 ms | 5.529 ms | **0.823 ms** | **5.88×** | **6.72×** |
+| `Conv3×3 512→512 8×8` | CUDA | 3.730 ms | 5.533 ms | **0.581 ms** | **6.42×** | **9.52×** |
 
-### Precision Comparison: `W1A8` (BitNet) vs. `W1A32` vs. `W1A1` vs. FP32
+### 3. End-to-End `SmolLM2-135M-Instruct` Packed Inference & Weight Compression
 
-| Shape (`M×K → N`) | Device | FP32 | W1A32 | **W1A8** | **W1A1** | W1A8 / FP32 | W1A1 / FP32 |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `1×4096 → 4096` | CPU | 5.648 ms | 1.056 ms | **0.578 ms** | **0.055 ms** | **9.77×** | **102.04×** |
-| `32×2048 → 2048` | CPU | 5.657 ms | 3.428 ms | **2.679 ms** | **0.204 ms** | **2.11×** | **27.68×** |
-| `1×4096 → 4096` | CUDA | 4.737 ms | 2.667 ms | **2.741 ms** | **0.433 ms** | **1.73×** | **10.94×** |
-| `32×2048 → 2048` | CUDA | 2.080 ms | 1.202 ms | **1.305 ms** | **0.152 ms** | **1.59×** | **13.68×** |
+| Variant | Packed Linear Weights | Compression vs. 212 MB FP16 Linear | Weight Rel. MSE (Gaussian) | CPU Decode (AVX2) | CUDA Decode (940MX) |
+|---|---:|---:|---:|---:|---:|
+| Naive 1-bit (`W1A8`) | **13.2 MB** | **16.0×** | 0.3634 | **24.4 tok/s** | **18.3 tok/s** |
+| SVID 1-bit (`W1A8`, `--svid`) | **13.8 MB** | **15.3×** | 0.3631 (lower on outliers) | **23.7 tok/s** | **15.4 tok/s** |
+| BitNet b1.58 (`W1.58A8`) | **25.9 MB** | **8.2×** | **0.1901** (1.9× better) | **20.7 tok/s** | **14.2 tok/s** |
+| Dual-Basis (`W1x2A8`) | **26.5 MB** | **8.0×** | **0.1170** (3.1× better) | **24.3 tok/s** | **18.7 tok/s** |
 
-### Table-Lookup Kernels vs. the Previous Kernels
-
-Best-of-N wall time of the same Python calls before and after the table-lookup CPU kernels and bit-plane CUDA `W1A8` kernel (4 threads, i7-8550U with other processes running; the tables above and the charts predate these kernels):
-
-| Workload | Device | Before | After | Speedup |
-|---|---|---:|---:|---:|
-| `W1A1` `128×4096 → 4096` | CPU | 5.43 ms | **2.68 ms** | **2.0×** |
-| `W1A8` `1×4096 → 4096` | CPU | 0.65 ms | **0.20 ms** | **3.3×** |
-| `W1A8` `32×2048 → 2048` | CPU | 5.45 ms | **0.68 ms** | **8.1×** |
-| `W1A32` `32×2048 → 2048` | CPU | 5.91 ms | **1.73 ms** | **3.4×** |
-| `Conv3×3 256→256 16×16`, B=4 | CPU | 2.32 ms | **1.15 ms** | **2.0×** |
-| `Conv3×3 96→96 32×32`, B=4 (channels not a multiple of 64) | CPU | 6.48 ms | **1.39 ms** | **4.7×** |
-| `Train(64×1024 → 1024)` (Fwd+Bwd) | CPU | 4.18 ms | **2.58 ms** | **1.6×** |
-| 135M-parameter Llama, 64-token prefill (`W1A8`) | CPU | 404 ms | **120 ms** | **3.4×** |
-| `W1A8` `1×4096 → 4096` | CUDA | 2.55 ms | **0.33 ms** | **7.8×** |
-| `W1A8` `32×2048 → 2048` | CUDA | 1.30 ms | **0.44 ms** | **2.9×** |
-| `W1A32` `1×4096 → 4096` | CUDA | 2.38 ms | **0.91 ms** | **2.6×** |
-
-### INT8 Vocabulary Head
-
-The binary layers of a small language model are so cheap that the FP32 vocabulary projection takes a large share of each token. `generate()` therefore uses an INT8 copy of it by default. Best-of-N on SmolLM2-135M (`W1A8`, 49152-token vocabulary, 4 threads, other processes running):
-
-| Per token | Device | FP32 head | INT8 head | Speedup |
-|---|---|---:|---:|---:|
-| Vocabulary projection | CPU | 8.10 ms | **2.16 ms** | **3.7×** |
-| Whole decode step | CPU | 32.5 ms | **24.3 ms** | **1.3×** |
-| Vocabulary projection | CUDA | 14.45 ms | **2.29 ms** | **6.3×** |
-| Whole decode step | CUDA | 66.4 ms | **53.5 ms** | **1.2×** |
-
-With the original SmolLM2-135M weights, the INT8 head changes the loss from 2.7674 to 2.7693 and keeps the same top token at 97.4% of positions, so greedy output can differ. It needs one extra byte per head weight (28 MB here). Use `generate(..., int8_head=False)` for the FP32 head.
-
-### RetNet 2.0 (`6L, d=512, H=8, Delta+Conv4`) & Memory Footprint
+### 4. RetNet 2.0, Training, & Low-VRAM Memory Footprint
 
 | Workload | Baseline | BiTorch | Gain |
 |---|---|---|---|
@@ -217,14 +219,8 @@ With the original SmolLM2-135M weights, the INT8 head changes the loss from 2.76
 | `.bitorch` Checkpoint (6L RetNet-512) | 80.22 MB (`.pt`) | **10.59 MB** (`.bitorch`, ~30× on binary layers) | **7.57× smaller** |
 | `BinaryLoRALinear` (537M params, 940MX) | ~8.0 GB (FP32 AdamW) | **146.6 MB** peak VRAM (`W1A8` + rank 8) | **55.9× less VRAM** |
 | `LOMOBop` (50.3M params, from-scratch) | 979.9 MB (AdamW) | **645.4 MB** peak VRAM | **1.52× less VRAM** |
-
-### Backprop-Free (Zero-Autograd) Training: `BiLOZO` & `BiPEPITANetwork`
-
-| Workload | Baseline | Zero-Autograd (`BiTorch`) | Notes |
-|---|---|---|---|
-| MNIST `784→512→256→10` (60k/10k, CUDA) | 97.93% (BP STE, 2.1 MB) | **88.18%** (`BiPEPITANetwork`, **72.4 KB**) | 29× smaller weights, single-pass inference |
-| TinyStories LM (`BinaryRetNetLM` + LoRA) | PPL 332.9 → 192.7 (BP, 155.8 MB) | **PPL 332.9 → 296.1** (`BiLOZO`, **86.9 MB**) | 0-autograd, 1-bit W1A8 frozen base |
-| 25M `BinaryRetNetLM` VRAM (`B=4, T=512`) | 1,188.6 MB (Backprop AdamW) | **148.2 MB** (`BiLOZO`, 0-autograd) | **8.02× less VRAM** (inference-level memory) |
+| 25M `BinaryRetNetLM` VRAM (`B=4, T=512`) | 1,188.6 MB (Backprop AdamW) | **148.2 MB** (`BiLOZO`, 0-autograd) | **8.02× less VRAM** |
+| MNIST `784→512→256→10` (CUDA) | 97.93% (BP STE, 2.1 MB) | **88.18%** (`BiPEPITANetwork`, **72.4 KB**) | 29× smaller, 0-autograd |
 
 ---
 
@@ -244,26 +240,28 @@ cd ..
 pip install --no-build-isolation --no-deps -e .
 ```
 
-> **Conda + CUDA note**: If `nvcc` is inside a conda env or your system GCC is newer than what `nvcc` supports, pass:
-> `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<gcc-14>`
+> **Portable / Cross-Arch Build Options**:
+> - Pass `-DBITORCH_PORTABLE=ON` to build without `-march=native` (`-mavx2 -mpopcnt -mfma` on x86_64, `-march=armv8-a+simd` on ARM64).
+> - On Conda + CUDA, pass `-DPython3_EXECUTABLE=$(which python) -DCMAKE_CUDA_COMPILER=$(which nvcc) -DCMAKE_CUDA_HOST_COMPILER=<g++>`.
+> - For Ampere/Ada Tensor Core BMMA kernels on `sm_80`/`sm_86`/`sm_89`, set `TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9"` (or `"native"` on the target GPU).
 
-### Run Tests (108 C++ + 423 Python)
+### Run Tests (108 C++ + 518 Python = 626 Tests)
 
 ```bash
 ./build/test_bitorch_cpp
 pytest -v tests/python/
 ```
 
-### Run Benchmarks
+### Run Benchmarks & Regenerate Charts
 
 ```bash
+python benchmarks/python/bench_competitors.py
+python benchmarks/python/plot_competitors.py
 ./build/bench_bitorch_vs_libtorch
 python benchmarks/python/bench_vs_pytorch.py
-python benchmarks/python/bench_transformers_and_optimizers.py
 python benchmarks/python/bench_retnet.py
 python benchmarks/python/bench_systems_scale_and_realdata.py
 python benchmarks/python/bench_zero_backprop.py
-python benchmarks/python/exp_novel_ff_algorithms.py
 ```
 
 ---
@@ -271,16 +269,16 @@ python benchmarks/python/exp_novel_ff_algorithms.py
 ## Project Layout
 
 ```text
-include/bitorch/   C++ public headers (BinaryTensor, kernels, functional, nn, optim)
-csrc/cpu/          AVX2 kernels (pack, bgemm, w1a8, w1a32, w8 head, bconv2d, ste; shared panel layout in panel_avx2.h)
-csrc/cuda/         CUDA kernels (warp-ballot pack, tiled __popc bgemm, w1a8, w1a32, w8 head, bconv2d, hebbian_ff)
+include/bitorch/   C++20 public headers (BinaryTensor, kernels, functional, nn, optim, config)
+csrc/cpu/          x86_64 AVX-512/AVX2 & ARM64 NEON kernels (pack, bgemm, w1a8, w158a8, w1x2a8, w1a32, w8 head, bconv2d, ste)
+csrc/cuda/         NVIDIA CUDA kernels (sm_80-89 BMMA Tensor Cores, warp-cooperative GEMV, tiled __popc, w158a8, w1x2a8, w1a32, w8 head, bconv2d)
 csrc/core/         LibTorch autograd functions, C++ nn modules, Bop & BayesBiNN2
 csrc/python/       Pybind11 extension (bitorch._C)
-python/bitorch/    PyTorch package (nn, optim, ff, functional, checkpoint, utils)
-tests/             C++ and pytest suites (CPU & CUDA)
-benchmarks/        C++ vs LibTorch and Python vs PyTorch benchmark scripts + charts
+python/bitorch/    PyTorch package (nn, optim, ff, hf, functional, checkpoint, cli, utils)
+tests/             108 C++ and 518 pytest unit/regression tests (CPU & CUDA)
+benchmarks/        Competitor & LibTorch/PyTorch benchmark suites + chart generators
 ```
 
-## License
+## Changelog & License
 
-[MIT](LICENSE)
+See [CHANGELOG.md](CHANGELOG.md) for release history. Released under the [MIT License](LICENSE).

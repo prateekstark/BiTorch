@@ -31,13 +31,14 @@ def _pick_device(dev: str) -> str:
 
 def _cmd_convert(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
-    print(f"Loading & stream-packing '{args.model}' (mode={args.mode}, lora_rank={args.lora_rank})...")
+    print(f"Loading & stream-packing '{args.model}' (mode={args.mode}, svid={args.svid}, lora_rank={args.lora_rank})...")
     model = BitLlamaForCausalLM.from_pretrained(
         args.model,
         mode=args.mode,
         lora_rank=args.lora_rank,
         device="cpu",
         revision=args.revision,
+        svid=args.svid,
     )
     model.save_bitorch(args.output)
     dt = time.perf_counter() - t0
@@ -168,7 +169,10 @@ def _cmd_info(args: argparse.Namespace) -> None:
             f"Arch:         {cfg.model_type} | L={cfg.num_hidden_layers} H={cfg.num_attention_heads} "
             f"(KV={cfg.num_key_value_heads}) D={cfg.hidden_size} FFN={cfg.intermediate_size} V={cfg.vocab_size}"
         )
-        print(f"Quant:        mode={cfg.quant_mode} | lora_rank={cfg.lora_rank} | tied_embed={cfg.tie_word_embeddings}")
+        print(
+            f"Quant:        mode={cfg.quant_mode} | svid={cfg.svid} | "
+            f"lora_rank={cfg.lora_rank} | tied_embed={cfg.tie_word_embeddings}"
+        )
         print(
             f"Memory:       {stats['total_mb']:.2f} MB total ({stats['packed_linear_mb']:.2f} MB 1-bit linear, "
             f"{stats['compression_vs_fp16']:.2f}x vs FP16)"
@@ -182,7 +186,12 @@ def main(argv=None) -> None:
     p_conv = sub.add_parser("convert", help="Convert a Hugging Face model to 1-bit .bitorch")
     p_conv.add_argument("model", help="HF repo id (e.g. HuggingFaceTB/SmolLM2-135M-Instruct) or local dir")
     p_conv.add_argument("-o", "--output", required=True, help="Output .bitorch path")
-    p_conv.add_argument("--mode", default="w1a8", choices=["w1a8", "w1a32", "w1a1"])
+    p_conv.add_argument(
+        "--mode", default="w1a8", choices=["w1a8", "w158a8", "w1x2a8", "w1a32", "w1a1"]
+    )
+    p_conv.add_argument(
+        "--svid", action="store_true", help="Use OneBit/ARB-LLM SVID row-column decomposition for 1-bit modes"
+    )
     p_conv.add_argument("--lora-rank", type=int, default=0, help="Attach BinaryLoRA adapters (0 = pure packed)")
     p_conv.add_argument("--revision", default=None)
     p_conv.set_defaults(func=_cmd_convert)

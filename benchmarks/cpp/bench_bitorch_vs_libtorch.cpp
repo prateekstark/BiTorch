@@ -1,10 +1,17 @@
 #include <bitorch/bitorch.h>
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -17,16 +24,36 @@ void sync_device(torch::Device device) {
     }
 }
 
-template <typename Fn>
-double measure_ms(Fn&& fn, torch::Device device, int warmup, int iters) {
-    for (int i = 0; i < warmup; ++i) fn();
-    sync_device(device);
+// Best time per call in ms for each function. The functions take turns, so other load on
+// the machine affects all of them alike, and the minimum drops the samples it slowed down.
+// Calls shorter than 1 ms are repeated within a sample. Set BITORCH_BENCH_SECONDS to change
+// how long each comparison samples (default 3).
+std::array<double, 3> best_ms(const std::array<std::function<void()>, 3>& fns, torch::Device device) {
+    const char* env = std::getenv("BITORCH_BENCH_SECONDS");
+    const double seconds = env ? std::atof(env) : 3.0;
+    auto sample = [&](const std::function<void()>& fn, int64_t calls) {
+        sync_device(device);
+        auto t0 = Clock::now();
+        for (int64_t i = 0; i < calls; ++i) fn();
+        sync_device(device);
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / static_cast<double>(calls);
+    };
 
-    auto t0 = Clock::now();
-    for (int i = 0; i < iters; ++i) fn();
-    sync_device(device);
-    auto t1 = Clock::now();
-    return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(iters);
+    std::array<int64_t, 3> calls{};
+    for (size_t f = 0; f < fns.size(); ++f) {
+        double once = sample(fns[f], 1);
+        for (int i = 0; i < 2; ++i) once = std::min(once, sample(fns[f], 1));
+        calls[f] = std::max<int64_t>(1, std::llround(1.0 / once));
+    }
+
+    std::array<double, 3> best;
+    best.fill(std::numeric_limits<double>::infinity());
+    const auto start = Clock::now();
+    for (int round = 0;
+         round < 10 || std::chrono::duration<double>(Clock::now() - start).count() < seconds; ++round) {
+        for (size_t f = 0; f < fns.size(); ++f) best[f] = std::min(best[f], sample(fns[f], calls[f]));
+    }
+    return best;
 }
 
 // Reference PyTorch/LibTorch naive BNN Linear (what a user writes in LibTorch without BiTorch)
@@ -92,8 +119,6 @@ void run_benchmarks(torch::Device device) {
     const bool is_cuda = device.is_cuda();
     const std::string dev_name = is_cuda ? "CUDA GPU" : "CPU (AVX2+POPCNT+OpenMP)";
     auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
-    const int warmup = is_cuda ? 10 : 5;
-    const int iters = is_cuda ? 30 : 20;
 
     // 1. Linear Inference
     print_header("C++ Linear INFERENCE — " + dev_name);
@@ -116,9 +141,11 @@ void run_benchmarks(torch::Device device) {
         bt->to(device); bt->eval(); bt->freeze();
 
         torch::NoGradGuard ng;
-        double t_fp32 = measure_ms([&]() { volatile auto y = pt_fp32->forward(x); }, device, warmup, iters);
-        double t_bnn  = measure_ms([&]() { volatile auto y = pt_bnn->forward(x); }, device, warmup, iters);
-        double t_bt   = measure_ms([&]() { volatile auto y = bt->forward(x); }, device, warmup, iters);
+        auto [t_fp32, t_bnn, t_bt] = best_ms({
+            [&]() { pt_fp32->forward(x); },
+            [&]() { pt_bnn->forward(x); },
+            [&]() { bt->forward(x); },
+        }, device);
 
         print_row("Linear(" + std::to_string(M) + "x" + std::to_string(K) + "->" + std::to_string(N) + ")",
                   t_fp32, t_bnn, t_bt);
@@ -137,23 +164,20 @@ void run_benchmarks(torch::Device device) {
         LibTorchBNNLinear pt_bnn(K, N); pt_bnn->to(device);
         bitorch::nn::BinaryLinear bt(K, N); bt->to(device);
 
-        double t_fp32 = measure_ms([&]() {
-            pt_fp32->zero_grad();
-            auto y = pt_fp32->forward(x);
-            y.sum().backward();
-        }, device, 3, 10);
-
-        double t_bnn = measure_ms([&]() {
-            pt_bnn->zero_grad();
-            auto y = pt_bnn->forward(x);
-            y.sum().backward();
-        }, device, 3, 10);
-
-        double t_bt = measure_ms([&]() {
-            bt->zero_grad();
-            auto y = bt->forward(x);
-            y.sum().backward();
-        }, device, 3, 10);
+        auto [t_fp32, t_bnn, t_bt] = best_ms({
+            [&]() {
+                pt_fp32->zero_grad();
+                pt_fp32->forward(x).sum().backward();
+            },
+            [&]() {
+                pt_bnn->zero_grad();
+                pt_bnn->forward(x).sum().backward();
+            },
+            [&]() {
+                bt->zero_grad();
+                bt->forward(x).sum().backward();
+            },
+        }, device);
 
         print_row("Train(" + std::to_string(M) + "x" + std::to_string(K) + "->" + std::to_string(N) + ")",
                   t_fp32, t_bnn, t_bt);
@@ -181,9 +205,11 @@ void run_benchmarks(torch::Device device) {
         bt->to(device); bt->eval(); bt->freeze();
 
         torch::NoGradGuard ng;
-        double t_fp32 = measure_ms([&]() { volatile auto y = pt_fp32->forward(x); }, device, 3, 10);
-        double t_bnn  = measure_ms([&]() { volatile auto y = pt_bnn->forward(x); }, device, 3, 10);
-        double t_bt   = measure_ms([&]() { volatile auto y = bt->forward(x); }, device, 3, 10);
+        auto [t_fp32, t_bnn, t_bt] = best_ms({
+            [&]() { pt_fp32->forward(x); },
+            [&]() { pt_bnn->forward(x); },
+            [&]() { bt->forward(x); },
+        }, device);
 
         print_row(c.label, t_fp32, t_bnn, t_bt);
     }

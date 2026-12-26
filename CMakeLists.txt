@@ -101,7 +101,7 @@ if(BITORCH_CUDA_FOUND)
     )
     target_compile_definitions(bitorch_core PUBLIC BITORCH_WITH_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set_target_properties(bitorch_core PROPERTIES CUDA_ARCHITECTURES "50")
+        set_target_properties(bitorch_core PROPERTIES CUDA_ARCHITECTURES "native")
     endif()
     target_compile_options(bitorch_core PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -Wno-deprecated-gpu-targets>
@@ -118,8 +118,26 @@ target_include_directories(bitorch_core PUBLIC
     ${TORCH_INCLUDE_DIRS}
 )
 
+# Portable per-architecture SIMD flags (x86_64 AVX-512/AVX2, ARM64 NEON, generic fallback)
+option(BITORCH_PORTABLE "Build portable binary without -march=native" OFF)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    if(BITORCH_PORTABLE)
+        set(BITORCH_CXX_ARCH_FLAGS -mavx2 -mpopcnt -mfma)
+    else()
+        set(BITORCH_CXX_ARCH_FLAGS -march=native)
+    endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    if(BITORCH_PORTABLE)
+        set(BITORCH_CXX_ARCH_FLAGS -march=armv8-a+simd)
+    else()
+        set(BITORCH_CXX_ARCH_FLAGS -mcpu=native)
+    endif()
+else()
+    set(BITORCH_CXX_ARCH_FLAGS "")
+endif()
+
 target_compile_options(bitorch_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -mavx2 -mpopcnt -mfma -funroll-loops -Wall -Wextra -Wno-unused-parameter>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 ${BITORCH_CXX_ARCH_FLAGS} -funroll-loops -Wall -Wextra -Wno-unused-parameter>
 )
 
 target_link_libraries(bitorch_core PUBLIC ${TORCH_LIBRARIES})

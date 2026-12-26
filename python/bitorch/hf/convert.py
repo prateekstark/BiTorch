@@ -26,23 +26,61 @@ def quantize_model_1bit(
     lora_alpha: float = 16.0,
     lam_init: float = 3.0,
     skip: Sequence[str] = ("embed", "lm_head", "head"),
+    svid: bool = False,
+    calib_inputs: Optional[Sequence[torch.Tensor]] = None,
 ) -> nn.Module:
-    """Convert all eligible nn.Linear layers in any PyTorch / HF model to 1-bit.
+    """Convert all eligible nn.Linear layers in any PyTorch / HF model to 1-bit / 1.58-bit / 2-basis.
 
     Args:
         model: Any PyTorch nn.Module (including transformers.PreTrainedModel).
-        mode: Compute kernel mode ('w1a8', 'w1a32', or 'w1a1').
+        mode: Compute kernel mode ('w1a8', 'w158a8', 'w1x2a8', 'w1a32', or 'w1a1').
         method:
-          - 'packed': Instant 1-bit PackedBitLinear (inference-only, 32x smaller).
+          - 'packed': Instant packed PackedBitLinear (inference-only, 16-32x smaller).
           - 'lora':   Frozen 1-bit base + trainable FP32 LoRA adapters (BinaryLoRALinear).
           - 'bayes':  BayesBinaryLinear initialized from sign(W) for BayesBiNN2 QAT.
         rank: LoRA rank (used when method='lora').
         lora_alpha: LoRA scaling alpha (used when method='lora').
         lam_init: Initial natural parameter magnitude (used when method='bayes').
         skip: Substring patterns of module names to keep in full precision.
+        svid: Use OneBit/ARB-LLM SVID row-column decomposition for 1-bit packed layers.
+        calib_inputs: Optional calibration input tensors to collect per-channel activation
+            energy E[x^2] (diagonal Hessian) for activation-aware packing (BiLLM/AWQ-style).
     """
     if method not in ("packed", "lora", "bayes"):
         raise ValueError(f"Unsupported method: {method}. Expected 'packed', 'lora', or 'bayes'.")
+
+    # Optional activation-aware diagonal Hessian collection E[x^2]
+    col_energy: Dict[str, torch.Tensor] = {}
+    if calib_inputs is not None and method == "packed":
+        hooks = []
+        counts: Dict[str, int] = {}
+
+        def _make_hook(layer_name: str):
+            def _hook(_mod, inp, _out):
+                x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
+                e = x.pow(2).sum(dim=0).cpu()
+                if layer_name not in col_energy:
+                    col_energy[layer_name] = e
+                    counts[layer_name] = x.shape[0]
+                else:
+                    col_energy[layer_name] += e
+                    counts[layer_name] += x.shape[0]
+            return _hook
+
+        for name, mod in model.named_modules():
+            if isinstance(mod, nn.Linear) and not any(s in name for s in skip):
+                hooks.append(mod.register_forward_hook(_make_hook(name)))
+        was_train = model.training
+        model.eval()
+        with torch.no_grad():
+            for sample in calib_inputs:
+                model(sample)
+        for h in hooks:
+            h.remove()
+        if was_train:
+            model.train()
+        for k in list(col_energy.keys()):
+            col_energy[k] = col_energy[k] / max(counts[k], 1)
 
     for name, mod in list(model.named_modules()):
         for cname, child in list(mod.named_children()):
@@ -53,7 +91,9 @@ def quantize_model_1bit(
                 continue
 
             if method == "packed":
-                new_mod = PackedBitLinear.from_linear(child, mode=mode)
+                new_mod = PackedBitLinear.from_linear(
+                    child, mode=mode, svid=svid, col_weights=col_energy.get(full)
+                )
             elif method == "lora":
                 new_mod = BinaryLoRALinear.from_linear(
                     child, rank=rank, lora_alpha=lora_alpha, mode=mode

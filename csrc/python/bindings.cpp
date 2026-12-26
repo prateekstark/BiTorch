@@ -95,6 +95,27 @@ PYBIND11_MODULE(_C, m) {
           py::arg("bias") = c10::nullopt,
           "Fast BitNet W1A8 (1-bit packed weights x per-token INT8 activations) linear kernel");
 
+    m.def("w158a8_linear_packed",
+          &bitorch::kernels::w158a8_linear_packed,
+          py::arg("input"),
+          py::arg("pos_packed"),
+          py::arg("neg_packed"),
+          py::arg("in_features"),
+          py::arg("alpha") = c10::nullopt,
+          py::arg("bias") = c10::nullopt,
+          "Fast BitNet b1.58 Ternary W1.58A8 (ternary {-1,0,+1} weights x per-token INT8 activations) kernel");
+
+    m.def("w1x2a8_linear_packed",
+          &bitorch::kernels::w1x2a8_linear_packed,
+          py::arg("input"),
+          py::arg("w1_packed"),
+          py::arg("w2_packed"),
+          py::arg("in_features"),
+          py::arg("alpha1"),
+          py::arg("alpha2"),
+          py::arg("bias") = c10::nullopt,
+          "Fast Dual-Basis 1-bit W1x2A8 (alpha1*B1 + alpha2*B2 x per-token INT8 activations) kernel");
+
     m.def("quantize_int8",
           &bitorch::kernels::quantize_int8,
           py::arg("weight"),

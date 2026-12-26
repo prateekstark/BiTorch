@@ -9,6 +9,10 @@
 #include <omp.h>
 #endif
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace bitorch {
 namespace kernels {
 
@@ -17,6 +21,22 @@ namespace {
 inline float scaled(int32_t diff, float K, const float* alpha, const float* bias, int64_t n) {
     return (K - 2.0f * static_cast<float>(diff)) * (alpha ? alpha[n] : 1.0f) + (bias ? bias[n] : 0.0f);
 }
+
+#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
+/// Native AVX-512 VPOPCNTDQ path: 512 binary MACs per single hardware instruction!
+inline int32_t xor_popcount_avx512(const uint64_t* a, const uint64_t* b, int64_t words) {
+    __m512i acc = _mm512_setzero_si512();
+    int64_t k = 0;
+    for (; k + 8 <= words; k += 8) {
+        __m512i va = _mm512_loadu_si512(a + k);
+        __m512i vb = _mm512_loadu_si512(b + k);
+        acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_xor_si512(va, vb)));
+    }
+    int64_t total = _mm512_reduce_add_epi64(acc);
+    for (; k < words; ++k) total += __builtin_popcountll(a[k] ^ b[k]);
+    return static_cast<int32_t>(total);
+}
+#endif
 
 #if defined(__AVX2__)
 
@@ -220,6 +240,32 @@ void bgemm_lut(
     }
 }
 
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+
+/// ARM64 NEON hardware vector popcount (vcntq_u8): 128 binary MACs per instruction!
+inline int32_t xor_popcount(const uint64_t* a, const uint64_t* b, int64_t words) {
+    const uint8_t* ab = reinterpret_cast<const uint8_t*>(a);
+    const uint8_t* bb = reinterpret_cast<const uint8_t*>(b);
+    const int64_t bytes = words * 8;
+    int64_t k = 0;
+    uint32x4_t acc32 = vdupq_n_u32(0);
+    // Accumulate 16-byte chunks into 16-bit lanes (flush every 16 chunks to avoid overflow)
+    for (; k + 16 <= bytes;) {
+        const int64_t end = std::min(k + 256, bytes & ~int64_t(15));
+        uint16x8_t sum16 = vdupq_n_u16(0);
+        for (; k < end; k += 16) {
+            uint8x16_t x = veorq_u8(vld1q_u8(ab + k), vld1q_u8(bb + k));
+            sum16 = vpadalq_u8(sum16, vcntq_u8(x));
+        }
+        acc32 = vpadalq_u16(acc32, sum16);
+    }
+    int32_t total = static_cast<int32_t>(
+        vgetq_lane_u32(acc32, 0) + vgetq_lane_u32(acc32, 1) +
+        vgetq_lane_u32(acc32, 2) + vgetq_lane_u32(acc32, 3));
+    for (; k < bytes; ++k) total += __builtin_popcount(ab[k] ^ bb[k]);
+    return total;
+}
+
 #else
 
 inline int32_t xor_popcount(const uint64_t* a, const uint64_t* b, int64_t words) {
@@ -254,7 +300,11 @@ void bgemm_cpu(
     #pragma omp parallel for schedule(static) if(M * N * words >= 4096 && N >= 16)
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t m = 0; m < M; ++m) {
+#if defined(__AVX512F__) && defined(__AVX512VPOPCNTDQ__)
+            const int32_t diff = xor_popcount_avx512(A_packed + m * words, B_packed + n * words, words);
+#else
             const int32_t diff = xor_popcount(A_packed + m * words, B_packed + n * words, words);
+#endif
             C[m * N + n] = scaled(diff, Kf, alpha, bias, n);
         }
     }
